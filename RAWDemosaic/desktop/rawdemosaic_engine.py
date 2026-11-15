@@ -1503,6 +1503,7 @@ def output_suffixes(opts, n_columns=0):
     sr = opts.get('sr') or {}
     if sr.get('save_each'):
         sfx += [f'_sr_{os.path.splitext(os.path.basename(m.get("path", "")))[0]}{e}' for m in sr.get('models', []) for e in ('.tif', '.jpg')]
+    if opts.get('lens_fix'): sfx += ['_lens' + s for s in sfx if not s.startswith('_col')]
     return sfx
 
 
@@ -1591,8 +1592,10 @@ def process(src, columns, opts, models, job, quick=False, on_column=None):
     images = None
     result = dict(blend=blend, columns=out_cols, files=files, seconds=time.time() - t0, quick=quick, stem=stem,
                   region=region or (0, 0, src.H, src.W), src_hw=(src.H, src.W), flip=0 if src.is_rgb else src.flip)
-    if not quick:
-        files += save_outputs(blend, stem, opts, models, job)
+    if not quick:   # opts['lens_fix'](blend, src, job) -> (lens-corrected, 'fix' | 'both') or None: tab 3's lens corrections
+        fix = opts['lens_fix'](blend, src, job) if opts.get('lens_fix') else None
+        if not fix or fix[1] == 'both': files += save_outputs(blend, stem, opts, models, job)
+        if fix: files += save_outputs(fix[0], stem + '_lens' if fix[1] == 'both' else stem, opts, models, job)
     return result
 
 

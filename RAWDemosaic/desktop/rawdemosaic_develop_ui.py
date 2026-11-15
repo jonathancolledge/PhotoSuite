@@ -45,12 +45,15 @@ TOOL_HINTS = {
     'rect': 'Drag a rectangle over the area (hold Alt to subtract). Middle-drag pans; Esc finishes.',
     'grad': 'Drag from where the adjustment is full to where it fades out. Drag the end circles to change angle and feather, the middle circle to move, '
             'the centre line to rotate, an outer line to change the feather. Delete or double-click the middle removes it. Esc finishes.',
+    'radial': 'Drag from the centre outwards for a circle. Drag the middle circle to move it, the side circles to change the size and angle '
+              '(Shift keeps it round), the inner circle to change the feather. Alt subtracts; Invert affects the outside instead. '
+              'Delete or double-click the middle removes it. Esc finishes.',
     'sam': 'Click the object to select it; right-click (or Alt-click) excludes; drag for a box; Shift-click starts another selection. Esc finishes.',
     'guides': 'Drag along an edge to draw a guide (up to four), drag an end to adjust it, double-click a guide to delete it. Enter (or Done) applies; Esc cancels.',
 }
-SV_TOOLS = ('guides', 'spot', 'brush', 'sam', 'lasso', 'mlasso', 'poly', 'rect', 'grad', 'fill')   # shown on the uncorrected picture
-RETOUCH_TOOLS = ('spot', 'brush', 'sam', 'lasso', 'mlasso', 'poly', 'rect', 'grad', 'fill')
-MASK_TOOLS = ('brush', 'lasso', 'mlasso', 'poly', 'rect', 'grad', 'sam', 'fill')
+SV_TOOLS = ('guides', 'spot', 'brush', 'sam', 'lasso', 'mlasso', 'poly', 'rect', 'grad', 'radial', 'fill')   # shown on the uncorrected picture
+RETOUCH_TOOLS = ('spot', 'brush', 'sam', 'lasso', 'mlasso', 'poly', 'rect', 'grad', 'radial', 'fill')
+MASK_TOOLS = ('brush', 'lasso', 'mlasso', 'poly', 'rect', 'grad', 'radial', 'sam', 'fill')
 LASSOS = ('lasso', 'mlasso', 'poly')
 TONE_RANGE = {k: (-200, 200) for k in ('highlights', 'shadows', 'midtones')}   # wider than the other sliders; the same strength per step
 GROUPS = {
@@ -413,7 +416,7 @@ class DevelopTab:
         self.bitmaps, self.fills, self.op_layers, self.rasters = {}, {}, {}, {}
         self.sel_mask = None; self.sel_spot = -1; self.tool = None; self.tool_snap = None
         self.brush = dict(size=0.03, feather=0.5, flow=1.0, erase=False); self.spot = dict(size=0.012, feather=0.4, mode='heal')
-        self.show_overlay = False; self.sam = None; self.sam_prompt = None; self.lasso = None; self.lw = None; self.snap = None; self.grad_sel = None
+        self.show_overlay = False; self.sam = None; self.sam_prompt = None; self.lasso = None; self.lw = None; self.snap = None; self.grad_sel = None; self.rad_sel = None
         self.zoom = 'fit'; self.z = 1.0; self.cx = self.cy = 0.0; self.before = False; self.space = False
         self.hist = None; self.lens_db = None; self.camera = None; self.lens_cands = []
         self.sliders = []; self.sections = {}; self.clip = None
@@ -834,7 +837,7 @@ class DevelopTab:
         r = self.row(b)
         self.tool_btns = {}
         for k, l in (('brush', 'Brush'), ('erase', 'Erase'), ('sam', 'Select (SAM2)'), ('fill', 'Fill'), (None, None),
-                     ('lasso', 'Lasso'), ('mlasso', 'Magnetic'), ('poly', 'Polygon'), ('rect', 'Rectangle'), ('grad', 'Gradient')):
+                     ('lasso', 'Lasso'), ('mlasso', 'Magnetic'), ('poly', 'Polygon'), ('rect', 'Rectangle'), (None, None), ('grad', 'Gradient'), ('radial', 'Radial')):
             if k is None: r = self.row(b); continue
             self.tool_btns[k] = self.btn(r, l, lambda k=k: self.mask_tool(k))
         r = self.row(b)
@@ -1587,7 +1590,7 @@ class DevelopTab:
 
     def _mask_visible(self):
         m = self.cur_mask()
-        return bool(m and m['comps'] and (self.show_overlay or self.tool in ('brush', 'sam', 'grad')))
+        return bool(m and m['comps'] and (self.show_overlay or self.tool in ('brush', 'sam', 'grad', 'radial')))
 
     def _source_overlay(self, img, s, pos):
         """The selected mask's raster over the uncorrected (rot90 only) view."""
@@ -1721,6 +1724,8 @@ class DevelopTab:
             cv.create_rectangle(a, b, c, d, outline=C['warn'], width=2, tags='ov')
         if t == 'grad':
             self.draw_grads()
+        if t == 'radial':
+            self.draw_radials()
         if t in ('brush', 'spot') and getattr(self, 'cursor', None):
             X, Y = self.cursor
             R = (self.brush['size'] if t == 'brush' else self.spot['size']) * W / self.view_dims()[0] * self.frame_diag
@@ -1794,13 +1799,14 @@ class DevelopTab:
         if t not in LASSOS: self.lasso = None
         if t == 'mlasso': self.lasso_prepare()
         if t == 'grad': self.grad_sel = next((c for c in reversed((self.cur_mask() or {}).get('comps', [])) if c['type'] == 'grad'), None)
+        if t == 'radial': self.rad_sel = next((c for c in reversed((self.cur_mask() or {}).get('comps', [])) if c['type'] == 'radial'), None)
         self.spots_btn.configure(text='Done' if t == 'spot' else 'Spots…')
         self.crop_btn.configure(text='Done' if t == 'crop' else 'Crop…')
         self.guides_btn.configure(text='Done' if t == 'guides' else 'Guides…')
         for b, on in ((self.straighten_btn, t == 'straighten'), (self.wb_btn, t == 'wb')):
             b.configure(style='Accent.TButton' if on else 'Small.TButton')
         self.hint.configure(text=(TOOL_HINTS.get(t, '') + (' ' + self.guides_summary() if t == 'guides' else '')) if t else '')
-        self.cv.configure(cursor='crosshair' if t in ('straighten', 'wb', 'sam', 'spot', 'brush', 'lasso', 'mlasso', 'poly', 'rect', 'grad', 'fill', 'guides') else 'arrow')
+        self.cv.configure(cursor='crosshair' if t in ('straighten', 'wb', 'sam', 'spot', 'brush', 'lasso', 'mlasso', 'poly', 'rect', 'grad', 'radial', 'fill', 'guides') else 'arrow')
         self.render_mask_ui(); self.update_view_name()
         self._shown = None if self._shown is None else self._shown
         self.request(); self.draw_overlay()
@@ -1865,6 +1871,7 @@ class DevelopTab:
         elif k == 'backslash': self.set_before(True)
         elif k in ('Delete', 'BackSpace') and self.tool == 'spot': self.delete_spot(self.sel_spot)
         elif k in ('Delete', 'BackSpace') and self.tool == 'grad': self.grad_delete(self.grad_sel)
+        elif k in ('Delete', 'BackSpace') and self.tool == 'radial': self.radial_delete(self.rad_sel)
         elif k in ('Delete', 'BackSpace') and self.tool == 'sam' and self.sam_prompt:
             pr = self.sam_prompt
             if pr['points']: pr['points'].pop()
@@ -1899,6 +1906,9 @@ class DevelopTab:
         if self.tool == 'grad' and not self._drag:
             h = self.grad_hit(e.x, e.y)
             self.cv.configure(cursor={'mid': 'fleur', 'rot': 'exchange', 'aline': 'sb_v_double_arrow', 'bline': 'sb_v_double_arrow'}.get(h and h[1], 'crosshair'))
+        if self.tool == 'radial' and not self._drag:
+            h = self.radial_hit(e.x, e.y)
+            self.cv.configure(cursor={'mid': 'fleur', 'x': 'exchange', 'y': 'exchange', 'f': 'sizing'}.get(h and h[1], 'crosshair'))
         if self.tool == 'crop' and not self._drag:
             h = self.crop_hit(e.x, e.y)
             self.cv.configure(cursor={'n': 'sb_v_double_arrow', 's': 'sb_v_double_arrow', 'e': 'sb_h_double_arrow', 'w': 'sb_h_double_arrow',
@@ -1958,6 +1968,8 @@ class DevelopTab:
             self._drag = dict(kind='rect', p=(u, v), cur=(u, v), erase=alt); return
         if t == 'grad':
             self.grad_press(e, alt); return
+        if t == 'radial':
+            self.radial_press(e, alt); return
         if t == 'brush':
             m = self.ensure_mask(); x, y = self.to_frame(*self.c2s(u, v))
             c = dict(type='brush', erase=self.brush['erase'], size=self.brush['size'], feather=self.brush['feather'], flow=self.brush['flow'], pts=[[x, y]])
@@ -2005,6 +2017,8 @@ class DevelopTab:
             d['cur'] = (u, v); self.draw_overlay()
         elif k == 'grad':
             self.grad_motion(d, e)
+        elif k == 'radial':
+            self.radial_motion(d, e)
         elif k == 'crop':
             self.params['geometry']['crop'] = self.drag_crop(d['start'], d['h'], u - d['p'][0], v - d['p'][1])
             self.params['geometry']['auto'] = False; self.redraw(); self.update_view_name()
@@ -2028,6 +2042,7 @@ class DevelopTab:
         elif k == 'lasso': self.lasso_add(d['erase'] or bool(e.state & ALT))
         elif k == 'rect': self.rect_add(d['p'], (u, v), d['erase'] or bool(e.state & ALT))
         elif k == 'grad': self.grad_release(d)
+        elif k == 'radial': self.radial_release(d)
         elif k == 'sam':
             pr = self.sam_prompt
             if not pr: return
@@ -2055,6 +2070,9 @@ class DevelopTab:
         if self.tool == 'grad':
             h = self.grad_hit(e.x, e.y)
             if h and h[1] == 'mid': self.grad_delete(h[0])
+        elif self.tool == 'radial':
+            h = self.radial_hit(e.x, e.y)
+            if h and h[1] == 'mid': self.radial_delete(h[0])
         elif self.tool in ('mlasso', 'poly') and self.lasso: self.lasso_close(bool(e.state & ALT))
         elif self.tool == 'spot':
             h = self.spot_hit(e.x, e.y)
@@ -2258,8 +2276,8 @@ class DevelopTab:
                 if c['type'] == 'sam':
                     ns += 1; pr = c.get('prompt')
                     name = f'SAM2 selection {ns}' + (f" ({len(pr['points'])} point{'s' if len(pr['points']) != 1 else ''}{', box' if pr.get('box') else ''})" if pr else '')
-                elif c['type'] in ('poly', 'grad'):
-                    kind = 'Gradient' if c['type'] == 'grad' else {'rect': 'Rectangle', 'polygon': 'Polygon'}.get(c.get('shape')) or ('Magnetic lasso' if c.get('magnetic') else 'Lasso')
+                elif c['type'] in ('poly', 'grad', 'radial'):
+                    kind = 'Gradient' if c['type'] == 'grad' else 'Radial' if c['type'] == 'radial' else {'rect': 'Rectangle', 'polygon': 'Polygon'}.get(c.get('shape')) or ('Magnetic lasso' if c.get('magnetic') else 'Lasso')
                     n[kind] = n.get(kind, 0) + 1; name = f'{kind} {n[kind]}'
                 elif c['type'] == 'fill': nf += 1; name = c.get('label') or f'Fill {nf}'
                 else: nb += 1; name = f'Brush stroke {nb}'
@@ -2286,6 +2304,7 @@ class DevelopTab:
     def part_picked(self):
         m, i = self._sel_part()
         if i is not None and self.tool == 'grad' and m['comps'][i]['type'] == 'grad': self.grad_sel = m['comps'][i]; self.draw_overlay()
+        if i is not None and self.tool == 'radial' and m['comps'][i]['type'] == 'radial': self.rad_sel = m['comps'][i]; self.draw_overlay()
 
     def part_edit(self):
         m, i = self._sel_part()
@@ -2294,6 +2313,9 @@ class DevelopTab:
         if c['type'] == 'grad':
             if self.tool != 'grad': self.set_tool('grad')
             self.grad_sel = c; self.draw_overlay(); return
+        if c['type'] == 'radial':
+            if self.tool != 'radial': self.set_tool('radial')
+            self.rad_sel = c; self.draw_overlay(); return
         if c['type'] != 'sam' or not c.get('prompt'): return
         if self.tool != 'sam': self.set_tool('sam')
         elif self.sam_prompt and self.sam_prompt.get('comp') not in (None, c): self.commit('SAM2 selection')
@@ -2441,6 +2463,109 @@ class DevelopTab:
         if not m or c is None or not any(x is c for x in m['comps']): return
         m['comps'] = [x for x in m['comps'] if x is not c]; self.grad_sel = None
         self.changed(); self.render_mask_ui(); self.draw_overlay(); self.commit(f"Gradient deleted ({m['name']})")
+
+    # radial masks: centre c in frame coordinates, radii rx / ry as fractions of the frame's diagonal, angle (radians, image
+    # orientation) of the rx axis, feather 0…1 of the size; worked on in canvas pixels
+    def radials(self):
+        return [c for c in (self.cur_mask() or {}).get('comps', []) if c['type'] == 'radial']
+
+    def rad_k(self):
+        """Canvas pixels per unit of rx / ry (as the brush's size)."""
+        return self.view_wh()[0] / self.view_dims()[0] * self.frame_diag
+
+    def rad_axes(self, c):
+        """The centre and the unit directions of the rx and ry axes, in canvas pixels."""
+        O = self.grad_xy(c['c']); F = self.frame; a = c.get('angle', 0)
+        P = self.grad_xy((c['c'][0] + math.cos(a) * 50 * F['w'] / self.img_w, c['c'][1] + math.sin(a) * 50 * F['h'] / self.img_h))
+        L = math.hypot(P[0] - O[0], P[1] - O[1]) or 1; ux, uy = (P[0] - O[0]) / L, (P[1] - O[1]) / L
+        return O, (ux, uy), (-uy, ux)
+
+    def rad_angle(self, O, ux, uy):
+        """A canvas direction from O -> the angle in image orientation."""
+        F = self.frame; a = self.grad_frame(*O); b = self.grad_frame(O[0] + ux * 50, O[1] + uy * 50)
+        return math.atan2((b[1] - a[1]) / F['h'] * self.img_h, (b[0] - a[0]) / F['w'] * self.img_w)
+
+    def rad_handles(self, c):
+        O, u, v = self.rad_axes(c); K = self.rad_k(); rx, ry = c['rx'] * K, c['ry'] * K; f = 1 - c.get('feather', 0.5)
+        return O, u, v, rx, ry, {'x': (O[0] + rx * u[0], O[1] + rx * u[1]), 'y': (O[0] + ry * v[0], O[1] + ry * v[1]),
+                                 'f': (O[0] - f * rx * u[0], O[1] - f * rx * u[1])}
+
+    def draw_radials(self):
+        cv, C = self.cv, self.C
+        rs = self.radials()
+        if not any(c is self.rad_sel for c in rs): self.rad_sel = None
+        for c in rs:
+            O, u, v, rx, ry, hs = self.rad_handles(c)
+            if c is self.rad_sel:
+                col = C['err'] if c.get('erase') else '#ffffff'
+                for s, dash in ((1, ()), (1 - c.get('feather', 0.5), (2, 4))):
+                    if s * min(rx, ry) < 1: continue
+                    pts = [z for i in range(73) for z in (O[0] + s * (math.cos(i * math.pi / 36) * rx * u[0] + math.sin(i * math.pi / 36) * ry * v[0]),
+                                                          O[1] + s * (math.cos(i * math.pi / 36) * rx * u[1] + math.sin(i * math.pi / 36) * ry * v[1]))]
+                    cv.create_line(*pts, fill='#000000', width=3, tags='ov')
+                    cv.create_line(*pts, fill=col, width=1, dash=dash, tags='ov')
+                for part in ('x', 'y', 'f'):
+                    X, Y = hs[part]; R = 5 if part == 'f' else 6
+                    cv.create_oval(X - R, Y - R, X + R, Y + R, fill='#888888' if part == 'f' else '#fff', outline='#000', width=2, tags='ov')
+            cv.create_oval(O[0] - 7, O[1] - 7, O[0] + 7, O[1] + 7, fill=C['accent'] if c is self.rad_sel else '#888888', outline='#000', width=2, tags='ov')
+
+    def radial_hit(self, X, Y):
+        """(radial, part): part 'x' / 'y' (a size handle), 'f' (the feather handle), 'mid'; or None."""
+        rs = self.radials(); sel = self.rad_sel if any(c is self.rad_sel for c in rs) else None
+        if sel:
+            O, u, v, rx, ry, hs = self.rad_handles(sel)
+            for part in ('x', 'y', 'f'):
+                if math.dist((X, Y), hs[part]) < 10 and (part != 'f' or math.dist(hs['f'], O) > 12): return sel, part
+        for c in ([sel] if sel else []) + [c for c in reversed(rs) if c is not sel]:
+            if math.dist((X, Y), self.grad_xy(c['c'])) < 10: return c, 'mid'
+        return None
+
+    def radial_press(self, e, alt):
+        h = self.radial_hit(e.x, e.y)
+        if h:
+            c, part = h; self.rad_sel = c
+        else:
+            m = self.ensure_mask()
+            c = dict(type='radial', c=self.grad_frame(e.x, e.y), rx=0.0, ry=0.0, angle=0.0, feather=0.5, erase=bool(alt) != bool(self.brush['erase']))
+            m['comps'].append(c); self.rad_sel = c; part = 'new'; self.render_mask_ui()
+        self._drag = dict(kind='radial', c=c, part=part, p=(e.x, e.y), O=self.grad_xy(c['c']), new=not h, moved=False)
+        self.draw_overlay()
+
+    def radial_motion(self, d, e):
+        c, part, O = d['c'], d['part'], d['O']; K = self.rad_k()
+        dx, dy = e.x - O[0], e.y - O[1]; r = math.hypot(dx, dy)
+        if part == 'mid':
+            c['c'] = self.grad_frame(O[0] + e.x - d['p'][0], O[1] + e.y - d['p'][1])
+        elif part == 'new':
+            c['rx'] = c['ry'] = r / K
+        elif part in ('x', 'y'):   # size along that axis, and the angle; Shift keeps it round
+            if r < 2: return
+            ux, uy = dx / r, dy / r
+            if part == 'y': ux, uy = uy, -ux   # the rx axis is a quarter turn back from the ry axis
+            c['angle'] = self.rad_angle(O, ux, uy)
+            if e.state & 0x1: c['rx'] = c['ry'] = r / K
+            else: c['rx' if part == 'x' else 'ry'] = r / K
+        else:   # the feather handle: on the inner ellipse, along the rx axis
+            _, u, _ = self.rad_axes(c)
+            s = -(dx * u[0] + dy * u[1]) / max(1e-6, c['rx'] * K)
+            c['feather'] = min(0.95, max(0.0, 1 - s))
+        d['moved'] = True; self.draw_overlay(); self.changed()
+
+    def radial_release(self, d):
+        c = d['c']
+        if d['new'] and c['rx'] * self.rad_k() < 4:   # a click, not a drag
+            m = self.cur_mask()
+            if m: m['comps'] = [x for x in m['comps'] if x is not c]
+            self.rad_sel = None; self.render_mask_ui(); self.draw_overlay(); return
+        if d['moved']:
+            self.changed(); self.render_mask_ui()
+            self.commit(('Radial' + (' (subtract)' if c.get('erase') else '')) if d['new'] else 'Radial adjusted')
+
+    def radial_delete(self, c):
+        m = self.cur_mask()
+        if not m or c is None or not any(x is c for x in m['comps']): return
+        m['comps'] = [x for x in m['comps'] if x is not c]; self.rad_sel = None
+        self.changed(); self.render_mask_ui(); self.draw_overlay(); self.commit(f"Radial deleted ({m['name']})")
 
     def retouch_snapshot(self):
         """The picture as shown in the retouch view (for the magnetic lasso and the fill tool)."""

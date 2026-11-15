@@ -65,10 +65,14 @@ RAW_DENOISE = [('none', 'None'), ('nind', 'RAW NIND-Unet (joint demosaic + denoi
 DEMOSAIC = [('amaze', 'AMaZE'), ('rcd', 'RCD'), ('mhc', 'Malvar (MHC)'), ('bilinear', 'Bilinear'),
             ('xt3', 'X-Trans: Markesteijn 3-pass'), ('xt1', 'X-Trans: Markesteijn 1-pass')]
 POST_DENOISE = [('none', 'None'), ('nind_rgb', 'NIND-Unet'), ('nind_linear', 'NIND-Unet (linear / X-Trans)')]
+# images that need no demosaicing (JPEG, TIFF, PNG …): the columns, or one pass of a denoiser instead
+RGB_MODES = [('nind_rgb', 'Denoise with NIND-Unet'), ('nind_linear', 'Denoise with NIND-Unet (linear)'), ('none', 'No denoise: colour conversion only'),
+             ('columns', 'Use the columns (their after-demosaic denoise, BM3D and detail boost)')]
 BM3D = [('none', 'None'), ('raw', 'RAW (each CFA plane, before demosaic)'), ('rgb', 'RGB (after demosaic)')]
 BOOST_STAGE = [('before', 'Before RAW denoise'), ('after', 'After RAW denoise')]
 SR_TARGETS = [('2', '×2'), ('4', '×4'), ('1', '×1 (same size: upscale, then back down)')]
 DOWNSCALE = [('lanczos', 'Lanczos-3'), ('box', 'Box (mean)')]
+LENS_MODES = [('off', 'Off: uncorrected'), ('fix', 'Corrected only'), ('both', 'Both: uncorrected + corrected (…_lens)')]
 RF_MODELS = E.BAYER_RF + E.XTRANS_RF
 FOCUS_STYLE = {'focus': ('#ff3b30', 2), 'af': (C['warn'], 1), 'face': (C['info'], 1)}   # colour, line width (as Photo Library)
 
@@ -290,6 +294,7 @@ class App:
         return dict(space=key_of([(k, E.SPACES[k]['label']) for k in E.OUTPUT_SPACES], self.out_space.get(), 'srgb'),
                     tiff=self.save_tiff.get(), jpeg=self.save_jpeg.get(), jpeg_quality=int(self.jpeg_q.get()),
                     save_columns=self.save_cols.get(), unique=self.unique.get(), out_dir=self.out_dir.get().strip(),
+                    lens_builtin=key_of(LENS_MODES, self.lens_builtin.get(), 'off'), lens_auto=key_of(LENS_MODES, self.lens_auto.get(), 'off'),
                     restore=list(self.restore_chain), sr=dict(enabled=self.sr_on.get(), target=key_of(SR_TARGETS, self.sr_target.get(), '2'), save_each=self.sr_each.get(),
                                                               downscale=key_of(DOWNSCALE, self.sr_down.get(), 'lanczos'), models=sr_models))
 
@@ -297,7 +302,7 @@ class App:
         s = self.settings
         zoomed = self.root.state() == 'zoomed'
         s.update(zoomed=zoomed, columns=self.columns, blend_mode=key_of(list(E.BLEND_MODES.items()), self.blend_mode.get(), 'mean'),
-                 out=self._collect_out(), models_dir=self.models_dir.get(), device=self.device_key(), show_focus=self.show_focus.get())
+                 rgb_mode=key_of(RGB_MODES, self.rgb_mode.get(), 'columns'), out=self._collect_out(), models_dir=self.models_dir.get(), device=self.device_key(), show_focus=self.show_focus.get())
         if not zoomed: s['geometry'] = self.root.geometry()
         try:
             with open(SETTINGS_PATH, 'w', encoding='utf-8') as f:
@@ -537,8 +542,15 @@ class App:
         self._button_row(c, [('Load settings…', self.load_settings_file), ('Save settings…', self.save_settings_file), ('Defaults', self.default_cols)], pady=(4, 6))
         self._build_column_editor(c)
 
+        c = self._card(left, 'JPEG, TIFF and PNG images (no demosaicing)')
+        self.rgb_mode = tk.StringVar(value=label_of(RGB_MODES, s.get('rgb_mode', 'columns')))
+        self._row(c, 'Process with', lambda p: self._combo(p, self.rgb_mode, RGB_MODES))
+        ttk.Label(c, text='RAW denoise and Demosaic never apply to these. NIND-Unet is the post-demosaic denoiser: it suits\n'
+                          'ordinary images; the linear version was trained on linear light. RAW files always use the columns.',
+                  style='Muted.TLabel', justify='left').pack(anchor='w', pady=(4, 0))
+
         c = self._card(left, 'Blend')
-        self.blend_mode = tk.StringVar(value=E.BLEND_MODES.get(s.get('blend_mode', 'mean'), 'Weighted mean'))
+        self.blend_mode =tk.StringVar(value=E.BLEND_MODES.get(s.get('blend_mode', 'mean'), 'Weighted mean'))
         self._row(c, 'Blend mode', lambda p: self._combo(p, self.blend_mode, list(E.BLEND_MODES.values())))
         ttk.Label(c, text='Blending is done in linear light. Median and detail-adaptive keep every column in memory.\n'
                           'Output colour space, JPEG, column TIFFs and super-resolution: see tab 3.',
@@ -701,6 +713,17 @@ class App:
         ttk.Entry(r, textvariable=self.out_dir).pack(side='left', fill='x', expand=True)
         ttk.Button(r, text='…', width=3, command=self.choose_out_dir).pack(side='left', padx=(4, 0))
         ttk.Label(c, text='Empty: next to each input file.', style='Muted.TLabel').pack(anchor='w')
+
+        c = self._card(left, 'Lens corrections when processing')
+        self.lens_builtin = tk.StringVar(value=label_of(LENS_MODES, o.get('lens_builtin', 'off')))
+        self._row(c, 'Built-in profile', lambda p: self._combo(p, self.lens_builtin, [l for _, l in LENS_MODES]))
+        self.lens_auto = tk.StringVar(value=label_of(LENS_MODES, o.get('lens_auto', 'off')))
+        self._row(c, 'Lensfun (EXIF)', lambda p: self._combo(p, self.lens_auto, [l for _, l in LENS_MODES]))
+        ttk.Label(c, text='Built-in: cameras RAW Demosaic has its own profile for (SJCAM). Lensfun: the lens is identified from\n'
+                          'the RAW\'s EXIF as Develop does; when it isn\'t certain, the file is saved uncorrected only and the log\n'
+                          'says why. Lensfun corrections are cropped to leave no empty corners. With Both, restoration and\n'
+                          'super-resolution run twice. Develop\'s own lens corrections are separate.',
+                  style='Muted.TLabel', justify='left').pack(anchor='w')
 
         c = self._card(left, 'Colour management')
         self.mon_var = tk.StringVar()
@@ -1126,7 +1149,7 @@ class App:
         self._remember_dir('json_dir', p)
         with open(p, 'w', encoding='utf-8') as f:
             json.dump(dict(app='RAW Demosaic desktop', columns=self.columns, blend_mode=key_of(list(E.BLEND_MODES.items()), self.blend_mode.get(), 'mean'),
-                           out=self._collect_out()), f, indent=1)
+                           rgb_mode=key_of(RGB_MODES, self.rgb_mode.get(), 'columns'), out=self._collect_out()), f, indent=1)
         self.log('ok', f'settings saved to {os.path.basename(p)}')
 
     def load_settings_file(self):
@@ -1142,12 +1165,15 @@ class App:
             messagebox.showerror(APP, f'{os.path.basename(p)} holds no column settings.'); return False
         self.columns = [E.new_column(**c) for c in d['columns']] or E.default_columns()
         if d.get('blend_mode') in E.BLEND_MODES: self.blend_mode.set(E.BLEND_MODES[d['blend_mode']])
+        if d.get('rgb_mode') in dict(RGB_MODES): self.rgb_mode.set(label_of(RGB_MODES, d['rgb_mode']))
         o = d.get('out')
         if o:
             if o.get('space') in E.OUTPUT_SPACES: self.out_space.set(E.SPACES[o['space']]['label'])
             for var, k in ((self.save_tiff, 'tiff'), (self.save_jpeg, 'jpeg'), (self.save_cols, 'save_columns')):
                 if k in o: var.set(bool(o[k]))
             if 'jpeg_quality' in o: self.jpeg_q.set(int(o['jpeg_quality']))
+            for var, k in ((self.lens_builtin, 'lens_builtin'), (self.lens_auto, 'lens_auto')):
+                if o.get(k) in dict(LENS_MODES): var.set(label_of(LENS_MODES, o[k]))
             if 'restore' in o: self.restore_chain = list(o['restore'])
             sr = o.get('sr')
             if sr:
@@ -1186,6 +1212,9 @@ class App:
         if not quick and not (opts['tiff'] or opts['jpeg']):
             messagebox.showinfo(APP, 'Choose TIFF and/or JPEG output on tab 3.'); return
         self._save_settings()
+        if not quick: opts['lens_fix'] = self._lens_fixer()
+        rgb_mode = key_of(RGB_MODES, self.rgb_mode.get(), 'columns')
+        rgb_cols = None if rgb_mode == 'columns' else [E.new_column(name=label_of(RGB_MODES, rgb_mode), postDenoise=rgb_mode)]
 
         def work(job):
             done = []
@@ -1207,7 +1236,7 @@ class App:
                     if not last:   # earlier files: a reduced copy keeps RAM in check
                         f = max(1, -(-max(img.shape[:2]) // 2400)); img = np.ascontiguousarray(img[::f, ::f])
                     self.q.put(('call', self._add_column_result, name, ci, col['name'], img, cfiles, quick, p, size, region))
-                res = E.process(src, columns, opts, self.models, sub, quick=quick, on_column=on_column)
+                res = E.process(src, rgb_cols if src.is_rgb and rgb_cols else columns, opts, self.models, sub, quick=quick, on_column=on_column)
                 big = E.display_image(res['blend'], 0 if last else 2400)
                 size = (res['blend'].shape[1], res['blend'].shape[0])
                 if k == len(paths) - 1:
@@ -1218,6 +1247,35 @@ class App:
                 done.append(p)
             return done
         self.run_task('Quick preview' if quick else f'Processing {len(paths)} file{"s" if len(paths) > 1 else ""}', work)
+
+    def _lens_fixer(self):
+        """Tab 3's lens corrections as E.process's opts['lens_fix'](blend, src, job) -> (corrected, 'fix' | 'both') or None."""
+        builtin, auto = key_of(LENS_MODES, self.lens_builtin.get(), 'off'), key_of(LENS_MODES, self.lens_auto.get(), 'off')
+        if builtin == 'off' and auto == 'off': return None
+        folders = self.develop.lens_folders()   # Tk variables are read on the Tk thread only
+        db = [self.develop.lens_db or None]
+
+        def fix(blend, src, job):
+            name = os.path.basename(src.path)
+            if getattr(src, 'distortion', None):
+                if builtin == 'off': return None
+                job.log('info', f'{name}: lens corrected with the built-in profile')
+                return E.correct_distortion(blend, src.distortion), builtin
+            if auto == 'off' or src.is_rgb: return None
+            import rawdemosaic_develop as V
+            if db[0] is None:
+                d = V.Lensfun(); db[0] = d if d.load(folders) else False
+                if not db[0]: job.log('warn', 'The Lensfun database was not found (models-desktop\\lensfun): run desktop\\setup_models.py.')
+            if not db[0]: return None
+            L, lens = V.auto_lens(db[0], src)
+            if not L:
+                job.log('warn', f'{name}: no lens correction, {lens}: saved uncorrected only'); return None
+            out = V.correct_lens_full(blend, lens)
+            if out is None:
+                job.log('warn', f'{name}: {V.Lensfun.label(L)} would crop away too much: saved uncorrected only'); return None
+            job.log('info', f'{name}: lens corrected with Lensfun\'s {V.Lensfun.label(L)} ({out.shape[1]}×{out.shape[0]} after cropping the empty corners)')
+            return out, auto
+        return fix
 
     def _begin_file_results(self):
         self._run_start = len(self.results)   # where this file's blend goes, above its columns

@@ -369,6 +369,47 @@ def map_points(g, lens, sw, sh, sc_src, pts):
     return _map_points(np.asarray(pts, np.float64), k, co, si, S, Hi, hasH, P, CW, CH, sw, sh)
 
 
+def correct_lens_full(img, lens):
+    """A whole image (full size) through a lens dict as Develop's lens_params makes it, cropped to the largest
+    centred rectangle of the same shape that has no empty corners. None if that would lose over half of each side."""
+    sh, sw = img.shape[:2]
+    g = dict(rot90=0, angle=0, Hinv=None)
+
+    def ok(s):
+        pts = [((u - 0.5) * sw * s, (v - 0.5) * sh * s) for k in range(9) for u, v in ((k / 8, 0), (k / 8, 1), (0, k / 8), (1, k / 8))]
+        P = map_points(g, lens, sw, sh, 1.0, pts)
+        return not np.isnan(P).any() and (P[:, 0] >= -0.5).all() and (P[:, 1] >= -0.5).all() and (P[:, 0] <= sw + 0.5).all() and (P[:, 1] <= sh + 0.5).all()
+    s = 1.0
+    if not ok(1.0):
+        lo, hi = 0.0, 1.0
+        for _ in range(30):
+            m = (lo + hi) / 2
+            if ok(m): lo = m
+            else: hi = m
+        s = lo
+    if s < 0.5: return None
+    return apply_geometry(img, g, dict(x=(1 - s) / 2, y=(1 - s) / 2, w=s, h=s), None, lens, sw)['data']
+
+
+def auto_lens(db, src):
+    """Lensfun's profile for a RAW's lens from its EXIF, chosen as Develop chooses it (a clear best match, or the only
+    lens that fits the camera's mount and the focal length): (lens, lens dict for correct_lens_full) or (None, why)."""
+    cam = db.find_camera(src.make, src.model)
+    cands = db.candidates(src.lens_make, src.lens, src.focal, cam)
+    if not cands: return None, 'no Lensfun profile fits this camera and focal length'
+    s, L = cands[0]
+    if s < 1.2 and len(cands) > 1:
+        return None, f'the lens ({src.lens or "not named in the file"}) could not be identified for certain'
+    crop_i = cam['crop'] if cam else (round(src.f35 / src.focal * 100) / 100 if src.f35 and src.focal else 1)
+    at = Lensfun.at(L, src.focal, src.aperture)
+    half = math.hypot(src.W, src.H) / 2
+    r = dict(unitD=half / ((L['crop'] / crop_i) * math.hypot(L['aspect'], 1)), unitV=half / (L['crop'] / crop_i), distAmt=1, vigAmt=1)
+    for k in ('dist', 'tca', 'vig'):
+        if at[k]: r[k] = at[k]
+    if not (r.get('dist') or r.get('tca') or r.get('vig')): return None, f'{Lensfun.label(L)} has no corrections at this focal length'
+    return L, r
+
+
 @njit(cache=_C)
 def _map_points(pts, k, co, si, S, Hi, hasH, P, CW, CH, sw, sh):
     out = np.full((pts.shape[0], 2), np.nan)
@@ -1538,6 +1579,15 @@ def draw_comp(c, W, H, frame, frame_diag, img_w, bitmaps):
         if L2 < 1e-6: return A.astype(np.float32), 0
         t = np.clip(((np.arange(H, dtype=np.float32) + 0.5 - ay) * (dy / L2))[:, None] +
                     ((np.arange(W, dtype=np.float32) + 0.5 - ax) * (dx / L2))[None, :], 0, 1)
+        return (1 - t * t * (3 - 2 * t)).astype(np.float32), 0
+    if c['type'] == 'radial':   # ellipse: full inside (1 - feather) of its size, none outside it, smooth between
+        cx, cy = px(*c['c']); k = frame_diag * W / img_w
+        rx, ry = max(0.5, c['rx'] * k), max(0.5, c['ry'] * k)
+        cs, sn = math.cos(c.get('angle', 0)), math.sin(c.get('angle', 0))
+        X = (np.arange(W, dtype=np.float32) + 0.5 - cx)[None, :]; Y = (np.arange(H, dtype=np.float32) + 0.5 - cy)[:, None]
+        d = np.sqrt(((X * cs + Y * sn) / rx) ** 2 + ((Y * cs - X * sn) / ry) ** 2)
+        f = min(1.0, max(1e-3, c.get('feather', 0.5)))
+        t = np.clip((d - (1 - f)) / f, 0, 1)
         return (1 - t * t * (3 - 2 * t)).astype(np.float32), 0
     if c['type'] in ('sam', 'fill'):
         bm = bitmaps.get(c['ref'])
