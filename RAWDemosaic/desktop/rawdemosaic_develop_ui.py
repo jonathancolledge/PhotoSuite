@@ -68,6 +68,10 @@ GROUPS = {
 }
 BR_MIN, BR_RANGE = 0.0002, 1000
 BUILTIN = 'builtin'   # the lens key of RAW Demosaic's own profile for the camera (E.HEADERLESS), when it has one
+# passport photos: print size, head height (crown to chin) and where the chin sits above the bottom edge, in mm
+PASSPORT_PRESETS = {'UK passport (35 × 45 mm)': dict(w=35.0, h=45.0, head_min=29.0, head_max=34.0, chin=7.0)}
+PASSPORT_FIELDS = (('w', 'Width'), ('h', 'Height'), ('chin', 'Chin above bottom'), ('head_min', 'Head height min'), ('head_max', 'Head height max'))
+PASSPORT_HINT = ' Passport: chin on the red line, the top of the head (crown, not hair) between the green lines, the face centred on the dashed line.'
 
 
 def identity_curve():
@@ -489,7 +493,7 @@ class DevelopTab:
             v = tk.BooleanVar(value=on); self.groups[k] = v
             ttk.Checkbutton(s.body, text=label, variable=v, style='Card.TCheckbutton').pack(anchor='w')
         self.muted(s.body, 'Same format as the web version. AI removals and outpainting are saved as recipes and recreated when applied.')
-        self._build_crop(left); self._build_lens(left); self._build_ca(left); self._build_transform(left); self._build_spots(left); self._build_masks(left)
+        self._build_crop(left); self._build_passport(left); self._build_lens(left); self._build_ca(left); self._build_transform(left); self._build_spots(left); self._build_masks(left)
         self._build_basic(left); self._build_presence(left)
         s = self.sec(left, 'curves', 'Curves & colour equalizer', key='curves')
         self.curve = CurveEditor(self, s.body)
@@ -750,6 +754,157 @@ class DevelopTab:
         r = self.row(s.body)
         self.outpaint_btn = self.btn(r, 'Outpaint empty areas', self.outpaint)
         self.outpaint_note = ttk.Label(r, text='', style='Muted.TLabel'); self.outpaint_note.pack(side='left')
+
+    # ─── passport photos: a crop at the passport's proportions with head-position guides, saved at its print size
+    def _build_passport(self, left):
+        ps = dict(next(iter(PASSPORT_PRESETS.values())), dpi=300, show=True) | (self.app.settings.get('passport') or {})
+        self.pp = {k: tk.StringVar(value=f'{float(ps[k]):g}') for k, _ in PASSPORT_FIELDS}
+        self._pp_last = {k: float(ps[k]) for k, _ in PASSPORT_FIELDS}
+        self.pp_dpi = tk.IntVar(value=int(ps['dpi']))
+        self.pp_show = tk.BooleanVar(value=bool(ps['show']))
+        self.pp_preset = tk.StringVar()
+        s = self.sec(left, 'passport', 'Passport photo')
+        b = s.body
+        r = self.row(b)
+        self.pp_btn = self.btn(r, 'Passport crop…', self.passport_crop)
+        self.btn(r, 'Save passport photo…', self.export_passport)
+        r = self.row(b); ttk.Label(r, text='Size', style='Card.TLabel', width=8).pack(side='left')
+        cb = ttk.Combobox(r, textvariable=self.pp_preset, state='readonly', values=list(PASSPORT_PRESETS) + ['Custom'])
+        cb.pack(side='left', fill='x', expand=True)
+        cb.bind('<<ComboboxSelected>>', lambda e: self.passport_preset())
+        g = ttk.Frame(b, style='Card.TFrame'); g.pack(fill='x', pady=2)
+        for i, (k, label) in enumerate(PASSPORT_FIELDS):
+            ttk.Label(g, text=label, style='Card.TLabel').grid(row=i // 2, column=(i % 2) * 2, sticky='w', padx=(0, 4))
+            ttk.Spinbox(g, textvariable=self.pp[k], from_=1, to=200, increment=0.5, width=6).grid(row=i // 2, column=(i % 2) * 2 + 1, sticky='w', padx=(0, 12))
+            self.pp[k].trace_add('write', lambda *a: self.passport_changed())
+        ttk.Label(g, text='(all in mm)', style='Muted.TLabel').grid(row=2, column=2, columnspan=2, sticky='w')
+        r = self.row(b); ttk.Label(r, text='Resolution', style='Card.TLabel', width=10).pack(side='left')
+        for d in (300, 600):
+            ttk.Radiobutton(r, text=f'{d} DPI', variable=self.pp_dpi, value=d, command=self.passport_changed).pack(side='left', padx=(0, 8))
+        ttk.Checkbutton(b, text='Show the guides on the developed result too', variable=self.pp_show, style='Card.TCheckbutton',
+                        command=lambda: (self.passport_changed(), self.draw_overlay())).pack(anchor='w')
+        self.muted(b, 'Passport crop sets the crop to the photo\'s proportions and opens the crop tool with guides: put the chin on the red line, '
+                      'the top of the head (the crown, not the hair) between the green lines, and centre the face on the dashed line. '
+                      'The ruler on the left is in mm. Use the white balance, exposure, shadows and whites above for a plain, light background. '
+                      'Save passport photo writes the crop at exactly its print size (sRGB, with the DPI in the file).')
+        self.pp_preset.set(self._pp_preset_name())
+        self._pp_key = self._pp_aspect_key()
+
+    def _pp_aspect_key(self):
+        sp = self.pp_spec()
+        return f'{sp["w"] / sp["h"]:.4f}'
+
+    def pp_spec(self):
+        """The passport's sizes in mm (the last valid value of a field that's being typed)."""
+        for k, _ in PASSPORT_FIELDS:
+            try:
+                v = float(self.pp[k].get())
+                if v > 0: self._pp_last[k] = v
+            except (ValueError, tk.TclError): pass
+        return dict(self._pp_last)
+
+    def _pp_preset_name(self):
+        sp = self.pp_spec()
+        return next((n for n, d in PASSPORT_PRESETS.items() if all(abs(sp[k] - d[k]) < 1e-6 for k in d)), 'Custom')
+
+    def passport_active(self, p=None):
+        """Whether the crop has the passport's proportions (so that the guides apply)."""
+        p = p or self.params
+        if p is None or p['aspect'] in ('orig', 'free'): return False
+        sp = self.pp_spec()
+        try: return abs(float(p['aspect']) - sp['w'] / sp['h']) < 2e-3
+        except ValueError: return False
+
+    def passport_preset(self):
+        d = PASSPORT_PRESETS.get(self.pp_preset.get())
+        if d:
+            for k, v in d.items(): self.pp[k].set(f'{v:g}')
+
+    def passport_changed(self):
+        sp = self.pp_spec()
+        prev, key = self._pp_key, self._pp_aspect_key(); self._pp_key = key
+        self.app.settings['passport'] = dict(sp, dpi=self.pp_dpi.get(), show=self.pp_show.get())
+        self.pp_preset.set(self._pp_preset_name())
+        if not self.ready(): return
+        p = self.params
+        if self.tool == 'crop' and key != prev and p['aspect'] == prev:   # the size changed while cropping: the frame follows (Done records it)
+            c = p['geometry']['crop']
+            p['aspect'] = key; r = self.aspect_n(p)
+            p['geometry']['crop'] = self.fit_crop(p['geometry'], r, c['x'] + c['w'] / 2, c['y'] + c['h'] / 2, min(1, c['w'] / (1 if r >= 1 else r)))
+            self.aspect.set(self.aspect_label(p)); self.request()
+        self.draw_overlay()
+
+    def aspect_label(self, p=None):
+        p = p or self.params
+        return dict(ASPECTS).get(p['aspect']) or ('Passport' if self.passport_active(p) else p['aspect'])
+
+    def passport_crop(self):
+        if not self.ready(): return
+        if self.tool == 'crop' and self.passport_active(): self.end_crop(True); return
+        if self.tool and self.tool != 'crop': self.set_tool(None)
+        p = self.params; c = p['geometry']['crop']; sp = self.pp_spec()
+        if not self.passport_active():
+            if self.tool == 'crop': self.end_crop(True)
+            p['aspect'] = self._pp_aspect_key()
+            p['geometry']['crop'] = self.fit_crop(p['geometry'], self.aspect_n(p), c['x'] + c['w'] / 2, c['y'] + c['h'] / 2, 1)
+            self.sync_all(); self.changed(); self.commit(f'Passport crop {sp["w"]:g}×{sp["h"]:g} mm')
+        self.set_tool('crop')
+
+    def draw_passport(self, x0, y0, x1, y1):
+        """The passport guides in the frame (x0, y0)-(x1, y1) on the canvas: mm ruler, centre line, chin line, crown band."""
+        cv, sp = self.cv, self.pp_spec()
+        ppm = (y1 - y0) / sp['h']
+        f = ('Segoe UI', 8, 'bold')
+        for mm in range(0, int(sp['h']) + 1):
+            y = y1 - mm * ppm; n = 7 if mm % 5 == 0 else 3
+            cv.create_line(x0 - n, y, x0, y, fill='#cccccc', tags='ov')
+            if mm % 5 == 0: cv.create_text(x0 - 10, y, text=str(mm), fill='#cccccc', anchor='e', font=('Segoe UI', 7), tags='ov')
+        xm = (x0 + x1) / 2
+        cv.create_line(xm, y0, xm, y1, fill='#66ccff', dash=(3, 3), tags='ov')
+        chin = y1 - sp['chin'] * ppm
+        cv.create_line(x0, chin, x1, chin, fill='#ff4444', width=2, tags='ov')
+        cv.create_text(x0 + 4, chin + 9, text='chin', fill='#ff4444', anchor='w', font=f, tags='ov')
+        top, bot = chin - sp['head_max'] * ppm, chin - sp['head_min'] * ppm
+        for y in (top, bot): cv.create_line(x0, y, x1, y, fill='#33cc66', width=2, dash=(6, 3), tags='ov')
+        xb = x1 - 10   # a bracket on the right marks the band (tk can't draw see-through fills on Windows)
+        cv.create_line(xb, top, xb, bot, fill='#33cc66', width=3, tags='ov')
+        cv.create_text(x0 + 4, (top + bot) / 2, text=f'crown {sp["head_min"]:g}–{sp["head_max"]:g} mm above chin', fill='#33cc66', anchor='w', font=f, tags='ov')
+
+    def export_passport(self):
+        if not self.ready(): return
+        if self.tool: self.end_tool(True)
+        if not self.passport_active():
+            messagebox.showinfo(APP, 'Press Passport crop… first and fit the head to the guides.'); return
+        try: opts = self.app.opts()
+        except Exception as ex: messagebox.showerror(APP, str(ex)); return
+        sp, dpi = self.pp_spec(), self.pp_dpi.get()
+        tw, th = round(sp['w'] / 25.4 * dpi), round(sp['h'] / 25.4 * dpi)
+        eff = self.full_dims()[0] / (sp['w'] / 25.4)
+        stem0 = self.info.get('stem') or os.path.splitext(self.info.get('path') or 'image')[0]
+        d = opts['out_dir'] or os.path.dirname(stem0)
+        base = os.path.basename(stem0) + '_passport'
+        if opts.get('unique', True): base = os.path.basename(E.unique_stem(os.path.join(d, base), ('.jpg', '.png')))
+        p = filedialog.asksaveasfilename(defaultextension='.jpg', initialdir=d, initialfile=base + '.jpg', title='Save the passport photo',
+                                         filetypes=[('JPEG', '*.jpg'), ('PNG', '*.png')])
+        if not p: return
+        wp = self.worker_params()
+
+        def work(job):
+            job.progress(0.05, f'Developing at full resolution ({"×".join(map(str, self.full_dims()))})')
+            with self.lock: full = self.dv.render_full(wp)
+            job.progress(0.85, f'Resizing to {tw}×{th} ({sp["w"]:g}×{sp["h"]:g} mm at {dpi} DPI)')
+            img = Image.fromarray(E.to_srgb8(full[..., :3])).resize((tw, th), Image.LANCZOS)
+            icc = E.icc_profile('srgb')
+            if p.lower().endswith('.png'): img.save(p, 'PNG', dpi=(dpi, dpi), icc_profile=icc)
+            else: img.save(p, 'JPEG', quality=95, subsampling=0, dpi=(dpi, dpi), icc_profile=icc)
+            return p
+
+        def done(f):
+            self.app.log('ok', f'saved {os.path.basename(f)} ({tw}×{th}, {sp["w"]:g}×{sp["h"]:g} mm at {dpi} DPI)')
+            if eff < dpi * 0.98:
+                messagebox.showinfo(APP, f'Saved. The crop is about {eff:.0f} DPI at {sp["w"]:g}×{sp["h"]:g} mm, below {dpi} DPI, so it was enlarged. '
+                                         'For the sharpest print, crop less tightly, use a larger image, or save at 300 DPI.')
+        self.app.run_task('Saving the passport photo', work, done)
 
     def _build_lens(self, left):
         s = self.sec(left, 'lens', 'Lens corrections', key='lens')
@@ -1018,7 +1173,7 @@ class DevelopTab:
         off = p.get('off') or {}
         for name, s in self.sections.items():
             if s.key: s.on.set(not off.get(s.key))
-        self.aspect.set(dict(ASPECTS).get(p['aspect'], 'Original'))
+        self.aspect.set(self.aspect_label(p))
         self.keep_empty.set(bool(p['geometry'].get('keepEmpty')))
         self._sync_mixer(); self.render_mask_ui(); self.render_spot_ui(); self.render_outpaint_ui(); self.render_lens_ui(); self.show_brush_size()
         self.curve.draw(); self.render_history(); self.update_view_name()
@@ -1686,7 +1841,9 @@ class DevelopTab:
         if t == 'crop':
             c = self.params['geometry']['crop']
             (x0, y0), (x1, y1) = P(c['x'], c['y']), P(c['x'] + c['w'], c['y'] + c['h'])
-            for k in (1, 2):
+            pp = self.passport_active()
+            if pp: self.draw_passport(x0, y0, x1, y1)
+            for k in (() if pp else (1, 2)):
                 cv.create_line(x0 + (x1 - x0) * k / 3, y0, x0 + (x1 - x0) * k / 3, y1, fill='#ffffff', dash=(2, 4), tags='ov')
                 cv.create_line(x0, y0 + (y1 - y0) * k / 3, x1, y0 + (y1 - y0) * k / 3, fill='#ffffff', dash=(2, 4), tags='ov')
             cv.create_rectangle(x0, y0, x1, y1, outline=C['accent'], width=2, tags='ov')
@@ -1742,6 +1899,8 @@ class DevelopTab:
                 cv.create_rectangle(a, b, c, d, outline=C['info'], dash=(4, 3), tags='ov')
             for u, v, l in pr['points']:
                 X, Y = P(u, v); cv.create_oval(X - 6, Y - 6, X + 6, Y + 6, fill=C['ok'] if l else C['err'], outline='#000', width=2, tags='ov')
+        if t is None and not self.before and self.pp_show.get() and self.passport_active():
+            self.draw_passport(*P(0, 0), *P(1, 1))
         if t == 'straighten':
             (ax, ay), (bx, by) = P(0, 0), P(1, 1)
             for k in range(1, 8):
@@ -1802,10 +1961,12 @@ class DevelopTab:
         if t == 'radial': self.rad_sel = next((c for c in reversed((self.cur_mask() or {}).get('comps', [])) if c['type'] == 'radial'), None)
         self.spots_btn.configure(text='Done' if t == 'spot' else 'Spots…')
         self.crop_btn.configure(text='Done' if t == 'crop' else 'Crop…')
+        self.pp_btn.configure(text='Done' if t == 'crop' and self.passport_active() else 'Passport crop…')
         self.guides_btn.configure(text='Done' if t == 'guides' else 'Guides…')
         for b, on in ((self.straighten_btn, t == 'straighten'), (self.wb_btn, t == 'wb')):
             b.configure(style='Accent.TButton' if on else 'Small.TButton')
-        self.hint.configure(text=(TOOL_HINTS.get(t, '') + (' ' + self.guides_summary() if t == 'guides' else '')) if t else '')
+        self.hint.configure(text=(TOOL_HINTS.get(t, '') + (' ' + self.guides_summary() if t == 'guides' else '')
+                                  + (PASSPORT_HINT if t == 'crop' and self.passport_active() else '')) if t else '')
         self.cv.configure(cursor='crosshair' if t in ('straighten', 'wb', 'sam', 'spot', 'brush', 'lasso', 'mlasso', 'poly', 'rect', 'grad', 'radial', 'fill', 'guides') else 'arrow')
         self.render_mask_ui(); self.update_view_name()
         self._shown = None if self._shown is None else self._shown
