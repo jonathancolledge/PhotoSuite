@@ -687,6 +687,7 @@ class Catalog:
             c.execute('DELETE FROM folders WHERE ' + fw, fp)
             c.execute('DELETE FROM roots WHERE path = ?', (root,))
             c.execute('DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM photo_tags)')
+            _drop_nobody(c)
 
     def folders(self):
         return [r['path'] for r in self.q('SELECT path FROM folders')]
@@ -1083,6 +1084,7 @@ class Catalog:
         with self.tx() as c:
             c.execute('DELETE FROM photos WHERE missing = 1')
             c.execute('DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM photo_tags)')
+            _drop_nobody(c)
         self._delete_thumbs(ids)
         return len(ids)
 
@@ -1101,6 +1103,7 @@ class Catalog:
                 part = ids[i:i + 900]
                 c.execute(f'DELETE FROM photos WHERE id IN ({",".join("?" * len(part))})', part)
             c.execute('DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM photo_tags)')
+            _drop_nobody(c)
         self._delete_thumbs(ids)
         return len(ids)
 
@@ -1455,6 +1458,12 @@ def _under(col, folder):
     f = norm(folder).rstrip(os.sep)
     pre = f + os.sep
     return f'({col} = ? COLLATE NOCASE OR lower(substr({col}, 1, ?)) = lower(?))', (f, len(pre), pre)
+
+
+def _drop_nobody(c):
+    """After photos are forgotten (their faces go with them): the people left with no face and no shared face go too."""
+    c.execute('DELETE FROM persons WHERE id NOT IN (SELECT person_id FROM faces WHERE person_id IS NOT NULL) '
+              'AND id NOT IN (SELECT person_id FROM person_refs)')
 
 
 # ───────────────────────────────────────────── backup and restore

@@ -16,6 +16,7 @@ import calendar
 import json
 import os
 import queue
+import random
 import subprocess
 import sys
 import threading
@@ -1673,6 +1674,7 @@ class App:
         self.log('ok', f'removed {n} deleted photo{"s" if n != 1 else ""} from the library')
         self.refresh()
         self.refresh_trees()
+        self.refresh_people()
 
     def selection_changed(self):
         if self._sel_due: self.root.after_cancel(self._sel_due)
@@ -1948,6 +1950,7 @@ class App:
         for r in roots: self.cat.remove_root(r)
         self.scope = None
         self.refresh_all()
+        self.refresh_people()
         self.log('ok', f'removed {len(roots)} folder{"s" if len(roots) != 1 else ""} from the library ({n} photos forgotten)')
 
     def find_moved(self):
@@ -2061,6 +2064,7 @@ class App:
         if messagebox.askyesno(APP, f'{n} catalogued photos are no longer on disk. Forget them (and their ratings and tags)?'):
             self.cat.forget_missing()
             self.refresh_all()
+            self.refresh_people()
 
     def rebuild_thumbs(self):
         ids = self.grid.selected_ids()
@@ -2353,7 +2357,30 @@ class App:
         if r['shared']:
             m.add_separator()
             m.add_command(label=f'Forget the {r["shared"]} faces shared for {r["name"]}', command=lambda: self.forget_shared(r))
+        m.add_separator()
+        m.add_command(label=f'Delete {r["name"]}…', command=lambda: self.delete_person(r))
         m.tk_popup(e.x_root, e.y_root)
+
+    def delete_person(self, r):
+        """Delete a person: their faces become unnamed (to be named again), the faces shared for them go, and their name
+        comes off their photos. A sum to work out first makes it deliberate."""
+        n, shared = r['n'] or 0, r['shared'] or 0
+        a, b = random.randint(12, 49), random.randint(12, 49)
+        ans = simpledialog.askstring(APP, f'Delete {r["name"]}?\n\n'
+                                          f'Their {n} face{"s" if n != 1 else ""} become unnamed'
+                                          + (f' and the {shared} face{"s" if shared != 1 else ""} shared for them {"are" if shared != 1 else "is"} forgotten' if shared else '') +
+                                          f', and "{r["name"]}" comes off their photos. The photos themselves stay.\n\n'
+                                          f'To be sure, what is {a} + {b}?', parent=self.root)
+        if ans is None: return
+        if ans.strip() != str(a + b):
+            messagebox.showinfo(APP, f'{ans.strip() or "Nothing"} isn\'t {a} + {b}, so {r["name"]} was not deleted.'); return
+        with self.cat.tx() as c:
+            c.execute('UPDATE faces SET person_id = NULL, assigned = NULL WHERE person_id = ?', (r['id'],))
+            c.execute('DELETE FROM person_refs WHERE person_id = ?', (r['id'],))
+            c.execute('DELETE FROM persons WHERE id = ?', (r['id'],))
+        self.log('ok', f'deleted {r["name"]}: {n} face{"s" if n != 1 else ""} unnamed')
+        self.refresh_people()
+        self.refresh()
 
     def forget_shared(self, r):
         if not messagebox.askyesno(APP, f'Forget the faces of {r["name"]} that were shared with you?\n\n'
