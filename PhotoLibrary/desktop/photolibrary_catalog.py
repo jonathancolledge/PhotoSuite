@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import sqlite3
 import sys
 import threading
@@ -1092,6 +1093,93 @@ class Catalog:
                     try: os.remove(self.thumb_path(pid, s, f))
                     except OSError: pass
 
+    def forget_photos(self, ids):
+        """Forget photos: their ratings, tags, descriptions, faces, AI data and thumbnails. The files are not touched."""
+        ids = list(ids)
+        with self.tx() as c:
+            for i in range(0, len(ids), 900):
+                part = ids[i:i + 900]
+                c.execute(f'DELETE FROM photos WHERE id IN ({",".join("?" * len(part))})', part)
+            c.execute('DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM photo_tags)')
+        self._delete_thumbs(ids)
+        return len(ids)
+
+    # ─── backup
+    def backup(self, dest, job, extra=()):
+        """Back up everything to dest (e.g. an external drive): every file in the library's folders, a snapshot of the catalog
+        (ratings, tags, descriptions, faces, people, AI data, saved filters), the thumbnails and extra files ((path, name in the
+        backup) pairs, e.g. the settings). Into dest itself when it already is a backup, else a "Photo Library backup" folder in it.
+        Only new and changed files are copied (same size and modification time = unchanged); nothing is deleted from the backup.
+        Returns a summary dict."""
+        bdir = backup_folder(dest)
+        bc = os.path.normcase(bdir).rstrip(os.sep) + os.sep
+        roots = self.roots()
+        for r in roots + [self.dir]:
+            rc = os.path.normcase(norm(r)).rstrip(os.sep) + os.sep
+            if bc.startswith(rc):
+                raise RuntimeError(f'The backup can\'t go inside {r}, which is part of what it backs up: choose another drive or folder.')
+            if rc.startswith(bc):
+                raise RuntimeError(f'{r} is inside the backup folder already: choose another place to back up to.')
+        man = read_backup(bdir) or {}
+        os.makedirs(bdir, exist_ok=True)
+        old = man.get('roots', []) + man.get('retired', [])
+        prev = {os.path.normcase(e['path']): e['folder'] for e in old}
+        taken = {e['folder'].lower() for e in old}
+        entries = []
+        for r in roots:                   # each library folder keeps the same folder in the backup, run after run
+            f = prev.get(os.path.normcase(r))
+            if not f:
+                base = _safe_name(os.path.basename(r.rstrip(os.sep)) or 'Drive ' + os.path.splitdrive(r)[0].rstrip(':'))
+                f, n = base, 2
+                while f.lower() in taken: f, n = f'{base} ({n})', n + 1
+                taken.add(f.lower())
+            entries.append(dict(path=r, folder=f))
+        current = {e['folder'].lower() for e in entries}
+        retired = [e for e in old if e['folder'].lower() not in current]   # folders no longer in the library: their copies stay
+
+        skip = {os.path.normcase(self.dir), os.path.normcase(bdir)}
+        pairs, absent = [], []
+        for e in entries:
+            if os.path.isdir(e['path']): pairs.append((e['path'], os.path.join(bdir, 'Photos', e['folder']), skip, ()))
+            else: absent.append(e['path']); job.log('warn', f'{e["path"]} is not there (a drive not connected?): its photos were not backed up')
+        lib = os.path.join(bdir, 'Library')
+        pairs.append((self.dir, lib, set(), ('catalog.sqlite', 'catalog.sqlite-wal', 'catalog.sqlite-shm')))
+        files = _list_files(pairs, job)
+        res = _copy_files(files, job, bdir, 'Backing up')
+
+        job.progress(1, 'Copying the catalog…')   # last, so that it matches the photos and thumbnails just copied
+        tmp = os.path.join(lib, 'catalog.sqlite.partial')
+        try:
+            os.makedirs(lib, exist_ok=True)
+            if os.path.exists(tmp): os.remove(tmp)
+            src, dst = sqlite3.connect(self.db_path, timeout=60), sqlite3.connect(tmp)
+            try:
+                src.backup(dst)           # a consistent snapshot, even while the app is using the catalog
+                dst.execute('PRAGMA journal_mode=DELETE')   # one self-contained file
+                dst.commit()
+            finally:
+                dst.close(); src.close()
+            for x in ('-wal', '-shm'):
+                if os.path.exists(os.path.join(lib, 'catalog.sqlite' + x)): os.remove(os.path.join(lib, 'catalog.sqlite' + x))
+            os.replace(tmp, os.path.join(lib, 'catalog.sqlite'))
+            for src_path, name in extra:
+                if os.path.isfile(src_path):
+                    d = os.path.join(bdir, name)
+                    os.makedirs(os.path.dirname(d), exist_ok=True)
+                    shutil.copy2(src_path, d)
+        except OSError as ex:
+            if _disk_full(ex): raise RuntimeError(f'The backup drive is full ({bdir}). Free some space or use a bigger drive, then back up again: '
+                                                  'what was copied is kept, so it carries on from there.') from ex
+            raise
+        st = self.stats()
+        man = dict(app='Photo Library', version=1, made=datetime.now().isoformat(' ', 'seconds'), library=self.dir,
+                   roots=entries, retired=retired, photos=st['n'], files=len(files), bytes=sum(x[2].st_size for x in files),
+                   history=(man.get('history') or [])[-49:] + [dict(made=datetime.now().isoformat(' ', 'seconds'), copied=res['copied'],
+                                                                     bytes=res['bytes'], failed=res['failed'])])
+        with open(os.path.join(bdir, BACKUP_MANIFEST), 'w', encoding='utf-8') as fh: json.dump(man, fh, indent=1)
+        with open(os.path.join(bdir, 'README.txt'), 'w', encoding='utf-8') as fh: fh.write(BACKUP_README)
+        return dict(res, folder=bdir, files=len(files), photos=st['n'], absent=absent, total=man['bytes'])
+
     # ─── photos that were moved
     def find_moved(self, folder, job, threads=8):
         """Catalogued photos whose files are gone, looked for in folder (and its subfolders): each one found keeps its
@@ -1367,6 +1455,161 @@ def _under(col, folder):
     f = norm(folder).rstrip(os.sep)
     pre = f + os.sep
     return f'({col} = ? COLLATE NOCASE OR lower(substr({col}, 1, ?)) = lower(?))', (f, len(pre), pre)
+
+
+# ───────────────────────────────────────────── backup and restore
+BACKUP_MANIFEST = 'photolibrary_backup.json'
+BACKUP_NAME = 'Photo Library backup'
+BACKUP_README = """Photo Library backup
+====================
+
+Photos/     a copy of every folder in the library (each in its own folder; see photolibrary_backup.json for where it came from)
+Library/    the catalog (catalog.sqlite: ratings, tags, descriptions, faces, people, AI data, saved filters) and the thumbnails
+Settings/   Photo Library's settings
+
+Backing up to this folder again copies only new and changed files. Nothing is ever deleted from it, so photos you delete or
+move in the library stay here too.
+
+To restore: Photo Library -> Settings & AI -> Backup -> Restore from a backup... and choose this folder. The photos go back to
+their original folders (or to a new place you choose), and the catalog is restored to a new library folder that the app then
+opens, with every photo's ratings, tags, faces and AI data.
+
+By hand: copy the folders in Photos back, set Settings & AI -> Catalog folder to a copy of Library, restart Photo Library and,
+if the photos are in a new place, use Find moved photos... on it.
+"""
+
+
+def backup_folder(dest):
+    """The backup folder for a chosen destination: itself when it already is a backup, else a "Photo Library backup" folder in it."""
+    dest = norm(dest)
+    return dest if os.path.isfile(os.path.join(dest, BACKUP_MANIFEST)) else os.path.join(dest, BACKUP_NAME)
+
+
+def read_backup(folder):
+    """A backup's manifest (dict), or None if folder isn't a Photo Library backup."""
+    try:
+        with open(os.path.join(folder, BACKUP_MANIFEST), encoding='utf-8') as f:
+            m = json.load(f)
+        return m if m.get('app') == 'Photo Library' else None
+    except Exception:
+        return None
+
+
+def _safe_name(s):
+    s = ''.join('_' if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in s).strip().rstrip('. ')
+    return s or 'Folder'
+
+
+def _list_files(pairs, job):
+    """[(source, destination, stat)] for every file under each (source folder, destination folder, folders to skip, names to skip)."""
+    out = []
+    for top, dst_top, skip, skip_names in pairs:
+        for dirpath, dirnames, filenames in os.walk(top):
+            job.check()
+            dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS and os.path.normcase(os.path.join(dirpath, d)) not in skip)
+            rel = os.path.relpath(dirpath, top)
+            for fn in filenames:
+                if fn in skip_names or fn.endswith('.partial'): continue
+                fp = os.path.join(dirpath, fn)
+                try: st = os.stat(fp)
+                except OSError: continue
+                out.append((fp, os.path.normpath(os.path.join(dst_top, rel, fn)), st))
+            if len(out) % 500 < len(filenames): job.progress(0, f'Listing the files… {len(out)}')
+    return out
+
+
+def _unchanged(st, dst):
+    """dst already holds this file: the same size and modification time (FAT drives keep times to 2 s)."""
+    try: d = os.stat(dst)
+    except OSError: return False
+    return d.st_size == st.st_size and abs(d.st_mtime - st.st_mtime) <= 2
+
+
+def _copy_files(files, job, where, label, overwrite=True):
+    """Copy (source, destination, stat) files that aren't there already (overwrite: or that changed). Returns a summary dict."""
+    todo = [x for x in files if not (_unchanged(x[2], x[1]) if overwrite else os.path.exists(x[1]))]
+    dev_of, need, free = {}, defaultdict(int), {}   # the space each destination drive needs, and has
+    for _, d, st in todo:
+        dd = os.path.dirname(d)
+        if dd not in dev_of:
+            p = dd
+            while not os.path.exists(p) and os.path.dirname(p) != p: p = os.path.dirname(p)
+            try:
+                dev_of[dd] = os.stat(p).st_dev
+                if dev_of[dd] not in free: free[dev_of[dd]] = (p, shutil.disk_usage(p).free)
+            except OSError:
+                dev_of[dd] = None
+        need[dev_of[dd]] += st.st_size
+    for dev, n in need.items():
+        if dev in free and n > free[dev][1] - 50 * 2 ** 20:
+            raise RuntimeError(f'Not enough space: {fmt_bytes(n)} to copy to {free[dev][0]}, {fmt_bytes(max(0, free[dev][1]))} free. '
+                               'Free some space or choose a bigger drive.')
+    total = sum(x[2].st_size for x in todo)
+    job.log('info', f'{label}: {len(todo)} of {len(files)} files to copy ({fmt_bytes(total)})' if todo else f'{label}: every file is already there')
+    res = dict(copied=0, bytes=0, failed=0, skipped=len(files) - len(todo))
+    t0, last = time.time(), 0
+    for i, (src, dst, st) in enumerate(todo):
+        job.check()
+        if time.time() - last > 0.25:
+            last = time.time()
+            job.progress(res['bytes'] / max(1, total), f'{label} {i}/{len(todo)} files, {fmt_bytes(res["bytes"])} of {fmt_bytes(total)}'
+                         + _eta(t0, res['bytes'], total))
+        tmp = dst + '.partial'
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(src, tmp)
+            os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))   # the modification time tells the next backup it's unchanged
+            os.replace(tmp, dst)
+            res['copied'] += 1; res['bytes'] += st.st_size
+        except OSError as ex:
+            try: os.remove(tmp)
+            except OSError: pass
+            if _disk_full(ex): raise RuntimeError(f'The drive is full ({os.path.dirname(dst)}). Free some space, then try again: '
+                                                  'what was copied is kept, so it carries on from there.') from ex
+            res['failed'] += 1
+            if res['failed'] <= 20: job.log('warn', f'could not copy {src}: {ex.strerror or ex}')
+    if res['failed'] > 20: job.log('warn', f'… {res["failed"]} files could not be copied in all')
+    return res
+
+
+def restore_backup(bdir, library_to, photos_to, job):
+    """Restore a backup. library_to: a new (or empty) folder for the catalog and thumbnails. photos_to: None puts each library
+    folder back where it was; otherwise each goes into its own folder inside photos_to, and the restored catalog points there.
+    Files already at a destination are never overwritten. Returns a summary dict."""
+    man = read_backup(bdir)
+    if not man: raise RuntimeError(f'{bdir} is not a Photo Library backup (it has no {BACKUP_MANIFEST}).')
+    library_to = norm(library_to)
+    if os.path.isdir(library_to) and os.listdir(library_to):
+        raise RuntimeError(f'{library_to} is not empty: the catalog is restored to a new folder.')
+    pairs, moves, gone = [], [], []
+    for e in man['roots']:
+        src = os.path.join(bdir, 'Photos', e['folder'])
+        if not os.path.isdir(src): gone.append(e['path']); job.log('warn', f'the backup holds no copy of {e["path"]}'); continue
+        dst = e['path'] if photos_to is None else os.path.join(norm(photos_to), e['folder'])
+        drive = os.path.splitdrive(dst)[0]
+        if drive and not os.path.exists(drive + os.sep):
+            raise RuntimeError(f'{e["path"]} was on {drive}, which isn\'t here. Restore the photos to a new folder instead.')
+        pairs.append((src, dst, set(), ()))
+        if photos_to is not None: moves.append((e['path'], dst))
+    pairs.append((os.path.join(bdir, 'Library'), library_to, set(), ()))
+    files = _list_files(pairs, job)
+    res = _copy_files(files, job, library_to, 'Restoring', overwrite=False)
+    db = os.path.join(library_to, 'catalog.sqlite')
+    if not os.path.isfile(db): raise RuntimeError('The backup holds no catalog (Library\\catalog.sqlite).')
+    if moves:                             # the photos are somewhere new: point the catalog at them
+        job.progress(1, 'Pointing the catalog at the restored photos…')
+        c = sqlite3.connect(db)
+        try:
+            for old, new in moves:
+                n = len(norm(old).rstrip(os.sep)) + 1
+                w, p = _under('path', old)
+                c.execute(f'UPDATE photos SET path = ? || substr(path, ?), folder = ? || substr(folder, ?) WHERE {w}', (new, n, new, n, *p))
+                c.execute(f'UPDATE folders SET path = ? || substr(path, ?) WHERE {w}', (new, n, *p))
+                c.execute('UPDATE roots SET path = ? WHERE path = ? COLLATE NOCASE', (new, norm(old)))
+            c.commit()
+        finally:
+            c.close()
+    return dict(res, library=library_to, roots=[d for _, d, _, _ in pairs[:-1]], gone=gone, settings=os.path.join(bdir, 'Settings'))
 
 
 # ───────────────────────────────────────────── filters

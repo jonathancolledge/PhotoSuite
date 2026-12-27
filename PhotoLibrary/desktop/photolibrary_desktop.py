@@ -23,6 +23,7 @@ import time
 import tkinter as tk
 import traceback
 from collections import OrderedDict, defaultdict
+from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageTk
@@ -535,6 +536,8 @@ class PhotoGrid:
             return 'break'
         if k in ('Return', 'space', 'KP_Enter'):
             self.toggle_single(); return 'break'
+        if k == 'Delete' and self.PREFIX == 'p':
+            self.app.forget_deleted(); return 'break'
         if k == 'Escape':
             if self.single(): self.toggle_single()
             else:
@@ -1170,6 +1173,15 @@ class App:
                           'Moved or renamed a folder? Find moved photos… reconnects its photos, keeping all of that.',
                   style='Muted.TLabel', justify='left').pack(anchor='w', pady=(4, 0))
 
+        c = self._card(left, 'Backup')
+        self._button_row(c, [('Back up everything…', self.backup_all), ('Restore from a backup…', self.restore_backup)], pady=(0, 0))
+        ttk.Label(c, text='Copies every photo in the library\'s folders (and any other files in them), the catalog — ratings, tags,\n'
+                          'descriptions, faces, people, AI data, saved filters — the thumbnails and the settings, e.g. to an external\n'
+                          'drive. Backing up to the same place again copies only what is new or changed; nothing is deleted from it.',
+                  style='Muted.TLabel', justify='left').pack(anchor='w', pady=(4, 0))
+        self.backup_lbl = ttk.Label(c, text=self._backup_text(), style='Card.TLabel', justify='left')
+        self.backup_lbl.pack(anchor='w', pady=(4, 0))
+
         c = self._card(left, 'Thumbnails')
         self._row(c, 'RAW thumbnails', lambda p: self._combo(p, self.thumb_mode, THUMB_MODES), 16)
         ttk.Label(c, text='Thumbnails are 128, 512 and 1024 px. A RAW file\'s embedded JPEG is used when it is big enough;\n'
@@ -1635,7 +1647,32 @@ class App:
         m.add_separator()
         m.add_command(label='Rebuild thumbnails', command=self.rebuild_thumbs)
         m.add_command(label='Run AI again', command=lambda: self.run_ai(self.grid.selected_ids()))
+        m.add_separator()
+        m.add_command(label='Remove from library (deleted files)…', accelerator='Del', command=self.forget_deleted)
         m.tk_popup(e.x_root, e.y_root)
+
+    def forget_deleted(self):
+        """Forget the selected photos whose files have been deleted (in Explorer, say). The app never deletes a file, and a
+        photo whose file is still there stays: forgetting it would only lose its tags until the next scan adds it again."""
+        ids = self.grid.selected_ids()
+        if not ids: return
+        rows = self.cat.rows(ids, 'id, name, path')
+        gone = [i for i in ids if i in rows and not os.path.lexists(rows[i]['path'])]
+        kept = len(ids) - len(gone)
+        if not gone:
+            messagebox.showinfo(APP, ('This photo\'s file is' if len(ids) == 1 else 'All these files are') + ' still on disk, so it stays in the '
+                                'library.\n\nThe app never deletes photos. To delete one, use Show in Explorer and delete the file there; '
+                                'then remove it from the library here.')
+            return
+        what = f'"{rows[gone[0]]["name"]}"' if len(gone) == 1 else f'{len(gone)} photos'
+        if not messagebox.askyesno(APP, f'Remove {what} from the library? The file{"s are" if len(gone) != 1 else " is"} no longer on disk; '
+                                        f'the catalog forgets {"their" if len(gone) != 1 else "its"} rating, tags, description and faces.' +
+                                        (f'\n\n{kept} of the selected photos are still on disk and stay.' if kept else ''), default='no'):
+            return
+        n = self.cat.forget_photos(gone)
+        self.log('ok', f'removed {n} deleted photo{"s" if n != 1 else ""} from the library')
+        self.refresh()
+        self.refresh_trees()
 
     def selection_changed(self):
         if self._sel_due: self.root.after_cancel(self._sel_due)
@@ -1946,6 +1983,76 @@ class App:
                                            'again there) or deleted (Forget missing photos).')
             messagebox.showinfo(APP, msg)
         self._rescan([], first=first, label='Finding moved photos', done=report)
+
+    # ─── backup and restore
+    def _backup_text(self):
+        b = self.settings.get('last_backup')
+        return f'Last backup: {b["when"]} to {b["folder"]}' if b else 'Not backed up yet.'
+
+    def backup_all(self):
+        last = self.settings.get('last_backup') or {}
+        d = filedialog.askdirectory(initialdir=os.path.dirname(last['folder']) if last.get('folder') else None,
+                                    title='Back up the library to… (e.g. an external drive)')
+        if not d: return
+        bdir = L.backup_folder(d)
+        roots, n = self.cat.roots(), self.cat.stats()['n']
+        again = L.read_backup(bdir)
+        if not messagebox.askokcancel(APP, f'Back up the {n} photos in {len(roots)} folder{"s" if len(roots) != 1 else ""}, the catalog, the thumbnails '
+                                           f'and the settings to\n\n{bdir}?\n\n' +
+                                           (f'It was last backed up there on {again["made"]}: only new and changed files are copied.' if again else
+                                            'The first backup copies everything, which can take a while; after that only new and changed files are copied.') +
+                                           ' Nothing is deleted from the backup.'):
+            return
+        self._save_settings()             # so the copy of the settings is up to date
+
+        def done(r):
+            self.settings['last_backup'] = dict(folder=r['folder'], when=datetime.now().strftime('%Y-%m-%d %H:%M'))
+            self.backup_lbl.configure(text=self._backup_text())
+            self.log('ok', f'backed up to {r["folder"]}: {r["copied"]} files copied ({L.fmt_bytes(r["bytes"])}), {r["skipped"]} already there')
+            msg = (f'Backed up to\n{r["folder"]}\n\n{r["files"]} files ({L.fmt_bytes(r["total"])}) for {r["photos"]} photos, plus the catalog and settings.\n'
+                   f'{r["copied"]} copied now ({L.fmt_bytes(r["bytes"])}), {r["skipped"]} were already there.')
+            if r['failed']: msg += f'\n\n{r["failed"]} files could not be copied: see the log.'
+            if r['absent']: msg += '\n\nNot backed up (not there — a drive not connected?):\n' + '\n'.join(r['absent'])
+            (messagebox.showwarning if r['failed'] or r['absent'] else messagebox.showinfo)(APP, msg)
+        self.run_task('Backing up', lambda job: self.cat.backup(d, job, [(SETTINGS_PATH, os.path.join('Settings', os.path.basename(SETTINGS_PATH)))]), done)
+
+    def restore_backup(self):
+        d = filedialog.askdirectory(title='Choose the backup to restore (the "Photo Library backup" folder)')
+        if not d: return
+        d = os.path.normpath(d)
+        bdir = next((x for x in (d, os.path.join(d, L.BACKUP_NAME)) if L.read_backup(x)), None)
+        if not bdir:
+            messagebox.showerror(APP, f'{d} is not a Photo Library backup: choose the folder that holds {L.BACKUP_MANIFEST}.'); return
+        man = L.read_backup(bdir)
+        where = '\n'.join('   ' + e['path'] for e in man['roots'])
+        ans = messagebox.askyesnocancel(APP, f'Backup of {man["made"]}: {man.get("photos", "?")} photos from\n{where}\n\n'
+                                             'Put the photos back in these folders?\n\nYes: the original folders (files already there are left alone).\n'
+                                             'No: choose a new place for them (e.g. a new drive).')
+        if ans is None: return
+        photos_to = None
+        if ans is False:
+            photos_to = filedialog.askdirectory(title='Where should the photos go? (each library folder gets its own folder in it)')
+            if not photos_to: return
+            photos_to = os.path.normpath(photos_to)
+        base = os.path.join(os.path.dirname(self.cat.dir), 'library restored ' + man['made'][:10])
+        lib, k = base, 2
+        while os.path.exists(lib) and os.listdir(lib): lib, k = f'{base} ({k})', k + 1
+        if not messagebox.askokcancel(APP, f'Restore the photos to {"their original folders" if photos_to is None else photos_to}, and the catalog and '
+                                           f'thumbnails to a new library folder:\n\n{lib}\n\nPhoto Library then opens the restored library. Your current '
+                                           f'one stays in {self.cat.dir}: switch back with Catalog folder above.'):
+            return
+
+        def done(r):
+            self.log('ok', f'restored {r["copied"]} files ({L.fmt_bytes(r["bytes"])}), {r["skipped"]} already there; library in {r["library"]}')
+            self.lib_dir.set(r['library'])
+            self._save_settings()
+            msg = (f'Restored {r["copied"]} files ({L.fmt_bytes(r["bytes"])}); {r["skipped"]} were already there and left alone.')
+            if r['failed']: msg += f'\n{r["failed"]} files could not be copied: see the log.'
+            if r['gone']: msg += '\n\nThe backup had no copy of:\n' + '\n'.join(r['gone'])
+            if messagebox.askyesno(APP, msg + f'\n\nRestart Photo Library now to open the restored library?\n({r["library"]})'):
+                self.on_close()
+                subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=HERE)
+        self.run_task('Restoring the backup', lambda job: L.restore_backup(bdir, lib, photos_to, job), done)
 
     def forget_missing(self):
         n = self.cat.q1('SELECT COUNT(*) FROM photos WHERE missing = 1')[0]
