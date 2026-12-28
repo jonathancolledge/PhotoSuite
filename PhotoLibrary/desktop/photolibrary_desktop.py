@@ -144,6 +144,13 @@ class ThumbLoader:
             self.q.put(('thumb_img', key, im))
 
     def _load(self, job):
+        if job[0] == 'video':
+            _, vid, w, h = job
+            p = self.cat.best_video_thumb(vid, max(w, h))
+            if not p: return None
+            im = Image.open(p).convert('RGB')
+            im.thumbnail((w, h), Image.LANCZOS)
+            return im
         if job[0] == 'photo':
             _, pid, w, h = job
             p = self.cat.best_thumb(pid, max(w, h))
@@ -413,7 +420,7 @@ class PhotoGrid:
         if z == self.zoom: return
         i = around if around is not None else self.focus if self.focus is not None else self._first_visible()
         self.zoom = z
-        self.app.zoom_changed(z)
+        self._zoomed(z)
         if i is not None: self.ensure_visible(i)
         self.request_redraw()
 
@@ -451,7 +458,7 @@ class PhotoGrid:
             pid = self.ids[i]
             cur = (self.rows.get(pid) or {}).get('rating', 0)
             targets = self.selected_ids() if pid in self.sel and len(self.sel) > 1 else [pid]
-            self.app.set_rating(targets, 0 if cur == part[1] else part[1])
+            self.rate(targets, 0 if cur == part[1] else part[1])
             self._press = None
             return
         self._press = (e.x, e.y + self.top, i, e.state, set(self.sel))
@@ -531,14 +538,14 @@ class PhotoGrid:
         if k in steps:
             self.move(steps[k], bool(e.state & SHIFT))
             return 'break'
-        if e.char and e.char in '012345' and not e.state & CTRL and self.PREFIX == 'p':
+        if e.char and e.char in '012345' and not e.state & CTRL and self.PREFIX != 'f':
             ids = self.selected_ids()
-            if ids: self.app.set_rating(ids, int(e.char))
+            if ids: self.rate(ids, int(e.char))
             return 'break'
         if k in ('Return', 'space', 'KP_Enter'):
             self.toggle_single(); return 'break'
-        if k == 'Delete' and self.PREFIX == 'p':
-            self.app.forget_deleted(); return 'break'
+        if k == 'Delete' and self.PREFIX != 'f':
+            self.on_delete(); return 'break'
         if k == 'Escape':
             if self.single(): self.toggle_single()
             else:
@@ -546,6 +553,17 @@ class PhotoGrid:
             return 'break'
         if e.char in ('+', '='): self.set_zoom(self.zoom + 1); return 'break'
         if e.char in ('-', '_'): self.set_zoom(self.zoom - 1); return 'break'
+
+
+    # ─── what the app does for this grid
+    def rate(self, ids, n):
+        self.app.set_rating(ids, n)
+
+    def on_delete(self):
+        self.app.forget_deleted()
+
+    def _zoomed(self, z):
+        self.app.zoom_changed(z)
 
 
 class FaceGrid(PhotoGrid):
@@ -592,6 +610,54 @@ class FaceGrid(PhotoGrid):
 
     def _on_menu(self, e):
         pass
+
+
+class VideoGrid(PhotoGrid):
+    """The same grid for videos (ids are video ids): a frame of each with its length; double-click or Enter plays it."""
+    PREFIX = 'v'
+
+    def single(self):
+        return False
+
+    def set_zoom(self, z, around=None):
+        super().set_zoom(min(z, len(ZOOMS) - 2), around)   # no one-filling-the-view size: a video plays in its own player
+
+    def cell_job(self, vid, bw, bh):
+        row = self.rows.get(vid)
+        if not row or row['thumb'] != 1: return None, None
+        return (self.PREFIX, vid, bw, bh), ('video', vid, bw, bh)
+
+    def draw_cell(self, i, x, y, cw, ch, band):
+        key = super().draw_cell(i, x, y, cw, ch, band)
+        r = self.rows.get(self.ids[i]) or {}
+        if cw >= 90:
+            d = L.fmt_duration(r.get('duration'))
+            t = self.cv.create_text(x + cw - 9, y + ch - band - 12, anchor='e', text='▶ ' + d if d else '▶', fill='#fff', font=self.f_badge)
+            x0, y0, x1, y1 = self.cv.bbox(t)
+            self.cv.create_rectangle(x0 - 4, y0 - 2, x1 + 4, y1 + 2, fill='#000', outline='', stipple='gray50')
+            self.cv.tag_raise(t)
+        return key
+
+    def rate(self, ids, n):
+        self.app.set_video_rating(ids, n)
+
+    def on_delete(self):
+        self.app.forget_deleted_videos()
+
+    def _zoomed(self, z):
+        self.app.video_zoom_changed(z)
+
+    def _changed(self):
+        self.app.video_selection_changed()
+
+    def toggle_single(self, i=None):
+        i = self.focus if i is None else i
+        if i is not None: self.app.play_videos([self.ids[i]])
+
+    def _on_menu(self, e):
+        i, _ = self.hit(e.x, e.y)
+        if i is not None and self.ids[i] not in self.sel: self.click(i)
+        self.app.video_menu(e)
 
 
 # ───────────────────────────────────────────── the app
@@ -653,7 +719,8 @@ class App:
                  rawdemosaic_dir=self.rd_dir.get().strip(), panostitch_dir=self.ps_dir.get().strip(), batch_settings=self.batch_json.get().strip(),
                  thumb_mode=key_of(THUMB_MODES, self.thumb_mode.get(), 1024), models_dir=self.models_dir.get().strip(),
                  device=self.device_key(), ai_faces=self.ai_faces.get(), ai_embed=self.ai_embed.get(), ai_caption=self.ai_caption.get(),
-                 ai_auto=self.ai_auto.get(), show_focus=self.show_focus.get(), thumb_format=self.cat.thumb_fmt, thumb_quality=self.cat.thumb_q)
+                 ai_auto=self.ai_auto.get(), show_focus=self.show_focus.get(), thumb_format=self.cat.thumb_fmt, thumb_quality=self.cat.thumb_q,
+                 video_zoom=self.vgrid.zoom, video_sort=self.v_sort.get(), video_desc=self.v_desc.get(), video_recursive=self.v_recursive.get())
         if not zoomed: s['geometry'] = self.root.geometry()
         try:
             with open(SETTINGS_PATH, 'w', encoding='utf-8') as f:
@@ -929,6 +996,7 @@ class App:
         self.nb.pack(fill='both', expand=True, padx=14, pady=(4, 8))
         self._build_settings_vars()
         self._build_library_tab()
+        self._build_videos_tab()
         self._build_people_tab()
         self._build_settings_tab()
         self.nb.bind('<<NotebookTabChanged>>', lambda e: self._tab_changed())
@@ -1103,10 +1171,252 @@ class App:
                           ('Find similar photos (AI)', self.find_similar)):
             ttk.Button(c, text=text, command=cmd).pack(fill='x', pady=2)
 
-    # ─── tab 2: people
+    # ─── videos
+    def _build_videos_tab(self):
+        s = self.settings
+        tab = ttk.Frame(self.nb, padding=(0, 8, 0, 0))
+        self.nb.add(tab, text='  Videos  ')
+        self.videos_tab = tab
+        left, _ = self._scroll_column(tab, 330)
+        right, _ = self._scroll_column(tab, 330, side='right')
+        mid = ttk.Frame(tab)
+        mid.pack(side='left', fill='both', expand=True, padx=10)
+
+        c = self._card(left, 'Folders')
+        self.vtree = self._tree(c, 18)
+        self._vtree_sel = None
+        self.vtree.bind('<<TreeviewSelect>>', lambda e: self._vtree_selected())
+        self.v_recursive = tk.BooleanVar(value=s.get('video_recursive', True))
+        ttk.Checkbutton(c, text='Include subfolders', variable=self.v_recursive, style='Card.TCheckbutton',
+                        command=lambda: self.refresh_videos(keep=False)).pack(anchor='w', pady=(4, 0))
+        ttk.Label(c, text='The videos beside your photos, in the folders you have added: they are catalogued when a folder is '
+                          'scanned (Rescan all finds those in folders added before). They stay where they are and play in your '
+                          'usual video player.', style='Muted.TLabel', wraplength=int(290 * self.ui_scale), justify='left').pack(anchor='w', pady=(6, 0))
+        c = self._card(left, 'Filter')
+        self.v_rating = tk.StringVar(value='Any')
+        self._row(c, 'Rating', lambda p: self._combo(p, self.v_rating, RATING_FILTER))
+        self.v_rating.trace_add('write', lambda *a: self.refresh_videos())
+        self._button_row(c, [('Clear filter', lambda: (self.v_rating.set('Any'), self.v_search.set('')))])
+
+        tb = ttk.Frame(mid, style='Card.TFrame', padding=(8, 6))
+        tb.pack(fill='x', pady=(0, 8))
+        bar = ttk.Frame(tb, style='Card.TFrame')
+        bar.pack(fill='x')
+        self.v_search = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.v_search, width=30).pack(side='left', fill='x', expand=True)
+        self.v_search.trace_add('write', lambda *a: self.refresh_videos())
+        ttk.Label(bar, text='  file name contains', style='Muted.TLabel').pack(side='left')
+        self.v_status = ttk.Label(bar, text='', style='Info.TLabel')
+        self.v_status.pack(side='left', padx=(12, 0))
+        bar = ttk.Frame(tb, style='Card.TFrame')
+        bar.pack(fill='x', pady=(6, 0))
+        self.v_sort = tk.StringVar(value=s.get('video_sort') if s.get('video_sort') in L.VIDEO_SORTS else 'Date taken')
+        self.v_desc = tk.BooleanVar(value=s.get('video_desc', False))
+        ttk.Label(bar, text='Sort', style='Card.TLabel').pack(side='left')
+        sc = self._combo(bar, self.v_sort, list(L.VIDEO_SORTS), 11)
+        sc.pack(side='left', padx=4)
+        sc.bind('<<ComboboxSelected>>', lambda e: self.refresh_videos())
+        ttk.Checkbutton(bar, text='Descending', variable=self.v_desc, style='Card.TCheckbutton', command=lambda: self.refresh_videos()).pack(side='left')
+        self.v_zoom_var = tk.IntVar(value=max(0, min(len(ZOOMS) - 2, int(s.get('video_zoom', 4)))))
+        self.v_zoom_lbl = ttk.Label(bar, text='', style='Muted.TLabel', width=9)
+        self.v_zoom_lbl.pack(side='right')
+        ttk.Scale(bar, from_=0, to=len(ZOOMS) - 2, variable=self.v_zoom_var, orient='horizontal', length=int(150 * self.ui_scale),
+                  command=lambda v: self.vgrid.set_zoom(round(float(v)))).pack(side='right', padx=(4, 4))
+        ttk.Label(bar, text='Size', style='Card.TLabel').pack(side='right', padx=(12, 0))
+
+        gc = ttk.Frame(mid, style='Card.TFrame', padding=4)
+        gc.pack(fill='both', expand=True)
+        self.vgrid = VideoGrid(self, gc)
+        self.vgrid.zoom = self.v_zoom_var.get()
+        self.video_zoom_changed(self.vgrid.zoom)
+
+        c = self._card(right, 'Selection')
+        self.v_title = ttk.Label(c, text='Nothing selected', style='Big.TLabel', wraplength=int(290 * self.ui_scale), justify='left')
+        self.v_title.pack(anchor='w')
+        self.v_info = ttk.Label(c, text='', style='Muted.TLabel', wraplength=int(300 * self.ui_scale), justify='left')
+        self.v_info.pack(anchor='w', pady=(4, 0))
+        sr = ttk.Frame(c, style='Card.TFrame'); sr.pack(fill='x', pady=(8, 0))
+        self.v_stars = []
+        for k in range(1, 6):
+            lb = tk.Label(sr, text='★', font=(UI_FONT, 18), bg=C['card'], fg=C['star_off'], cursor='hand2')
+            lb.pack(side='left')
+            lb.bind('<Button-1>', lambda e, k=k: self.set_video_rating(self.vgrid.selected_ids(), k))
+            self.v_stars.append(lb)
+        lb = tk.Label(sr, text='  clear', font=(UI_FONT, 9), bg=C['card'], fg=C['muted'], cursor='hand2')
+        lb.pack(side='left', pady=(6, 0))
+        lb.bind('<Button-1>', lambda e: self.set_video_rating(self.vgrid.selected_ids(), 0))
+        c = self._card(right, 'Open')
+        for text, cmd in (('Play', lambda: self.play_videos(self.vgrid.selected_ids())),
+                          ('Show in Explorer' if WINDOWS else 'Show in folder', self.reveal_video),
+                          ('Show the photos in its folder', self.video_folder_photos),
+                          ('Remove from library (deleted files)…', self.forget_deleted_videos)):
+            ttk.Button(c, text=text, command=cmd).pack(fill='x', pady=2)
+
+    def _refresh_vtree(self):
+        """The folders that hold videos (counts include subfolders), under the library's folders."""
+        counts = self.cat.video_folder_counts()
+        nc = os.path.normcase
+        total = defaultdict(int)
+        for f, n in counts.items():
+            p = f
+            while True:
+                total[nc(p)] += n
+                q = os.path.dirname(p)
+                if q == p: break
+                p = q
+        roots = [r for r in self.cat.roots() if total.get(nc(r))]
+        rootset = {nc(r) for r in roots}
+        kids = defaultdict(list)
+        for f in set(self.cat.folders()) | set(counts):
+            if nc(f) not in rootset and total.get(nc(f)): kids[nc(os.path.dirname(f))].append(f)
+        t = self.vtree
+        opened = {i for i in self._all_items(t) if t.item(i, 'open')} if t.get_children() else {'__first__'}
+        t.delete(*t.get_children())
+        t.insert('', 'end', iid='__all__', text='All videos', values=(sum(counts.values()),))
+        added = set()
+
+        def add(parent, path, label):
+            if nc(path) in added: return
+            added.add(nc(path))
+            t.insert(parent, 'end', iid=path, text=label, values=(total[nc(path)],),
+                     open=path in opened or ('__first__' in opened and parent == ''))
+            for ch in sorted(kids.get(nc(path), []), key=lambda p: os.path.basename(p).lower()):
+                add(path, ch, os.path.basename(ch))
+        for r in roots:
+            add('', r, r)
+        sel = self._vtree_sel or '__all__'
+        if not t.exists(sel): sel = '__all__'
+        self._vtree_sel = sel
+        t.selection_set(sel)
+
+    def _vtree_selected(self):
+        s = self.vtree.selection()
+        if s and s[0] != self._vtree_sel:
+            self._vtree_sel = s[0]
+            self.refresh_videos(keep=False)
+
+    def refresh_videos(self, keep=True, tree=False):
+        if not hasattr(self, 'vgrid'): return
+        if tree: self._refresh_vtree()
+        folder = self._vtree_sel if self._vtree_sel not in (None, '__all__') else None
+        ids = self.cat.video_ids(folder, self.v_recursive.get(), self.v_search.get().strip(), key_of(RATING_FILTER, self.v_rating.get()),
+                                 self.v_sort.get(), self.v_desc.get())
+        rows = {k: dict(r) for k, r in self.cat.video_rows(ids).items()}
+        any_ = self.cat.q1('SELECT 1 FROM videos LIMIT 1')
+        self.vgrid.empty_text = ('Nothing matches.' if any_ else
+                                 'No videos yet.\n\nVideos in the folders you add are catalogued when the folder is scanned:\n'
+                                 'Rescan all (top right) finds the ones in folders added before.')
+        self.vgrid.set_items(ids, rows, keep)
+        total = sum(r['duration'] or 0 for r in rows.values())
+        self.v_status.configure(text=f'{len(ids)} video{"s" if len(ids) != 1 else ""}' + (f' · {L.fmt_duration(total)}' if total else ''))
+
+    def video_zoom_changed(self, z):
+        self.v_zoom_var.set(z)
+        self.v_zoom_lbl.configure(text=f'{ZOOMS[z]} px')
+
+    def video_selection_changed(self):
+        ids = self.vgrid.selected_ids()
+        rows = [self.vgrid.rows[i] for i in ids if i in self.vgrid.rows]
+        n = len(rows)
+        if not n:
+            self.v_title.configure(text='Nothing selected')
+            self.v_info.configure(text=f'{len(self.vgrid.ids)} videos shown.\n\nDouble-click (or Enter) plays a video in your usual player. '
+                                       '0–5 rate the selected videos; Del removes ones whose files you have deleted.')
+        elif n == 1:
+            r = rows[0]
+            lines = [f'{r["taken"] or "?"}' + ('  (the file\'s date)' if r['taken_src'] == 'file' else '')]
+            if r['duration']: lines.append(f'{L.fmt_duration(r["duration"])} long')
+            if r['width']: lines.append(f'{r["width"]} × {r["height"]}' + (f' at {r["fps"]:g} fps' if r['fps'] else ''))
+            lines += [fmt_size(r['size'] or 0), r['folder']]
+            if r['missing']: lines.append('⚠ The file is no longer there (moved or deleted outside the app).')
+            elif r['thumb'] == -1: lines.append('No preview: the video could not be read (it may still play).')
+            self.v_title.configure(text=r['name'])
+            self.v_info.configure(text='\n'.join(lines))
+        else:
+            dur, size = sum(r['duration'] or 0 for r in rows), sum(r['size'] or 0 for r in rows)
+            self.v_title.configure(text=f'{n} videos')
+            self.v_info.configure(text=f'{L.fmt_duration(dur)} in all, {L.fmt_bytes(size)}')
+        rs = {r['rating'] for r in rows}
+        cur = rs.pop() if len(rs) == 1 else 0
+        for k, lb in enumerate(self.v_stars, 1):
+            lb.configure(fg=C['warn'] if k <= cur else C['star_off'])
+
+    def set_video_rating(self, ids, r):
+        if not ids: return
+        self.cat.set_video_rating(ids, r)
+        for vid in ids:
+            if vid in self.vgrid.rows: self.vgrid.rows[vid]['rating'] = r
+        self.vgrid.request_redraw()
+        self.video_selection_changed()
+        self.status.configure(text=f'{len(ids)} video{"s" if len(ids) != 1 else ""} rated {r}★' if r else f'{len(ids)} unrated')
+
+    def _video_paths(self, ids=None):
+        rows = self.vgrid.rows
+        return [rows[i]['path'] for i in (ids if ids is not None else self.vgrid.selected_ids()) if i in rows]
+
+    def play_videos(self, ids):
+        paths = self._video_paths(ids)
+        there = [p for p in paths if os.path.exists(p)]
+        if paths and not there:
+            messagebox.showinfo(APP, 'That video is no longer there (moved or deleted outside the app).'); return
+        for p in there[:5]:
+            if WINDOWS: os.startfile(p)
+            else: subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', p])
+
+    def reveal_video(self):
+        p = self._video_paths()
+        if p: show_in_explorer(p[0])
+
+    def video_folder_photos(self):
+        p = self._video_paths()
+        if not p: return
+        folder = os.path.dirname(p[0])
+        if not self.ftree.exists(folder):
+            messagebox.showinfo(APP, f'There are no photos in {folder}.'); return
+        self.browse.select(0)
+        self.ftree.selection_set(folder)
+        self.ftree.see(folder)
+        self.nb.select(0)
+
+    def video_menu(self, e):
+        if not self.vgrid.selected_ids(): return
+        m = self._menu()
+        m.add_command(label='Play', command=lambda: self.play_videos(self.vgrid.selected_ids()))
+        m.add_command(label='Show in Explorer' if WINDOWS else 'Show in folder', command=self.reveal_video)
+        m.add_command(label='Show the photos in its folder', command=self.video_folder_photos)
+        rm = self._menu()
+        for k in range(6):
+            rm.add_command(label='Unrated' if k == 0 else '★' * k, command=lambda k=k: self.set_video_rating(self.vgrid.selected_ids(), k))
+        m.add_cascade(label='Rating', menu=rm)
+        m.add_separator()
+        m.add_command(label='Remove from library (deleted files)…', accelerator='Del', command=self.forget_deleted_videos)
+        m.tk_popup(e.x_root, e.y_root)
+
+    def forget_deleted_videos(self):
+        """As for photos: only videos whose files have been deleted (in Explorer, say) can be removed; the app never deletes one."""
+        ids = self.vgrid.selected_ids()
+        if not ids: return
+        rows = self.vgrid.rows
+        gone = [i for i in ids if i in rows and not os.path.lexists(rows[i]['path'])]
+        kept = len(ids) - len(gone)
+        if not gone:
+            messagebox.showinfo(APP, ('This video\'s file is' if len(ids) == 1 else 'All these files are') + ' still on disk, so it stays in the '
+                                'library.\n\nThe app never deletes videos. To delete one, use Show in Explorer and delete the file there; '
+                                'then remove it from the library here.')
+            return
+        what = f'"{rows[gone[0]]["name"]}"' if len(gone) == 1 else f'{len(gone)} videos'
+        if not messagebox.askyesno(APP, f'Remove {what} from the library? The file{"s are" if len(gone) != 1 else " is"} no longer on disk.' +
+                                        (f'\n\n{kept} of the selected videos are still on disk and stay.' if kept else ''), default='no'):
+            return
+        n = self.cat.forget_videos(gone)
+        self.log('ok', f'removed {n} deleted video{"s" if n != 1 else ""} from the library')
+        self.refresh_videos(tree=True)
+
+    # ─── tab 3: people
     def _build_people_tab(self):
         tab = ttk.Frame(self.nb, padding=(0, 8, 0, 0))
         self.nb.add(tab, text='  People  ')
+        self.people_tab = tab
         left, _ = self._scroll_column(tab, 330)
         right = ttk.Frame(tab)
         right.pack(side='left', fill='both', expand=True, padx=(10, 0))
@@ -1152,6 +1462,7 @@ class App:
     def _build_settings_tab(self):
         tab = ttk.Frame(self.nb, padding=(0, 8, 0, 0))
         self.nb.add(tab, text='  Settings & AI  ')
+        self.settings_tab = tab
         cols = ttk.Frame(tab)
         cols.pack(fill='both', expand=True)
         left = ttk.Frame(cols); left.pack(side='left', fill='both', expand=True)
@@ -1277,9 +1588,10 @@ class App:
         if p: self.batch_json.set(os.path.normpath(p))
 
     def _tab_changed(self):
-        i = self.nb.index('current')
-        if i == 1: self.refresh_people()
-        elif i == 2: self.refresh_settings_info()
+        tab = self.nb.nametowidget(self.nb.select())
+        if tab is self.people_tab: self.refresh_people()
+        elif tab is self.videos_tab: self.refresh_videos(tree=True)
+        elif tab is self.settings_tab: self.refresh_settings_info()
 
     # ─────────────────────────────── worker plumbing
     def run_task(self, label, fn, done=None):
@@ -1321,7 +1633,7 @@ class App:
                 m = self.q.get_nowait()
                 kind = m[0]
                 if kind == 'thumb_img':
-                    (self.grid if m[1][0] == 'p' else self.fgrid).got(m[1], m[2])
+                    {'p': self.grid, 'f': self.fgrid, 'v': self.vgrid}[m[1][0]].got(m[1], m[2])
                 elif kind == 'log':
                     self.log(m[1], m[2])
                 elif kind == 'progress':
@@ -1381,6 +1693,7 @@ class App:
         self.refresh_lists()
         self._tree_spec = object()
         self.refresh()
+        self.refresh_videos(tree=True)
 
     def refresh_lists(self):
         tags = self.cat.all_tags()
@@ -2133,6 +2446,7 @@ class App:
         npers = self.cat.q1('SELECT COUNT(*) FROM persons')[0]
         self.stats_lbl.configure(text=f'{st["n"]} photos ({st["raw"]} RAW) in {len(self.cat.roots())} folder{"s" if len(self.cat.roots()) != 1 else ""}\n'
                                       f'{st["th"]} with thumbnails, {st["miss"]} missing on disk\n'
+                                      f'{self.cat.q1("SELECT COUNT(*) FROM videos")[0]} videos\n'
                                       f'AI: {st["f"]} searched for faces ({nf} found, {npers} people named), {st["e"]} embedded, {st["c"]} captioned\n'
                                       f'Catalog: {self.cat.db_path}')
 
@@ -2237,7 +2551,7 @@ class App:
         self.face_name.set('')
         title = f'Faces in {self.cat.q1("SELECT name FROM photos WHERE id = ?", (ids[0],))[0]}' if n == 1 else f'Faces in {n} photos'
         self._load_faces('photos', tuple(ids), title, keep=False)
-        self.nb.select(1)
+        self.nb.select(self.people_tab)
         self._next_unnamed()
         self.face_name_box.focus_set()
 

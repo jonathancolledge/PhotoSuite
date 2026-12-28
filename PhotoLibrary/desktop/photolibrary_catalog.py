@@ -14,13 +14,14 @@ import math
 import os
 import shutil
 import sqlite3
+import struct
 import sys
 import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 from PIL import Image, ImageCms, ImageOps
@@ -40,6 +41,11 @@ RAW_EXTS = ('.nef', '.nrw', '.cr2', '.cr3', '.crw', '.arw', '.srf', '.sr2', '.ra
             '.srw', '.x3f', '.3fr', '.fff', '.iiq', '.mos', '.mef', '.mrw', '.erf', '.kdc', '.dcr', '.raw', '.rwl', '.gpr')
 IMAGE_EXTS = ('.jpg', '.jpeg', '.jfif', '.png', '.tif', '.tiff', '.bmp', '.webp')
 SUPPORTED_EXTS = RAW_EXTS + IMAGE_EXTS
+# videos in the same folders are catalogued too (their own table and tab), read with OpenCV's FFmpeg
+VIDEO_EXTS = ('.mp4', '.mov', '.m4v', '.3gp', '.avi', '.mts', '.m2ts', '.mkv', '.wmv', '.webm', '.mpg', '.mpeg', '.insv', '.lrv')
+VIDEO_THUMB_SIZES = (512, 1024)
+VIDEO_SORTS = {'Date taken': 'taken {d}, name', 'File name': 'name {d}', 'Duration': 'duration {d}, taken', 'Size': 'size {d}, taken',
+               'Rating': 'rating {d}, taken', 'Folder': 'folder {d}, name'}
 THUMB_SIZES = (128, 512, 1024)
 # thumbnail formats: file extension, Pillow format, save options. At about the same fidelity as JPEG 88 (PSNR to the
 # original, measured on this library) WebP 85 is ~35% smaller and AVIF 65-70 ~45-50% smaller; both decode in < 20 ms.
@@ -554,6 +560,20 @@ CREATE TABLE IF NOT EXISTS person_refs (   -- faces of a person shared from anot
 CREATE INDEX IF NOT EXISTS person_refs_person ON person_refs(person_id);
 CREATE INDEX IF NOT EXISTS faces_photo ON faces(photo_id);
 CREATE INDEX IF NOT EXISTS faces_person ON faces(person_id);
+CREATE TABLE IF NOT EXISTS videos (
+    id INTEGER PRIMARY KEY,
+    path TEXT UNIQUE NOT NULL COLLATE NOCASE,
+    folder TEXT NOT NULL COLLATE NOCASE,
+    name TEXT NOT NULL,
+    ext TEXT, size INTEGER, mtime REAL,
+    taken TEXT, taken_src TEXT,            -- video (the file's own header) | file (modification time)
+    duration REAL, width INTEGER, height INTEGER, fps REAL,
+    rating INTEGER NOT NULL DEFAULT 0,
+    thumb INTEGER NOT NULL DEFAULT 0,      -- 0 to do, 1 done, -1 failed
+    missing INTEGER NOT NULL DEFAULT 0,
+    added TEXT
+);
+CREATE INDEX IF NOT EXISTS videos_folder ON videos(folder);
 CREATE TABLE IF NOT EXISTS image_vectors (
     photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
     model TEXT NOT NULL,
@@ -683,11 +703,14 @@ class Catalog:
         w, p = _under('path', root)
         fw, fp = _under('path', root)
         with self.tx() as c:
+            vids = [r[0] for r in c.execute('SELECT id FROM videos WHERE ' + w, p)]
             c.execute('DELETE FROM photos WHERE ' + w, p)
+            c.execute('DELETE FROM videos WHERE ' + w, p)
             c.execute('DELETE FROM folders WHERE ' + fw, fp)
             c.execute('DELETE FROM roots WHERE path = ?', (root,))
             c.execute('DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM photo_tags)')
             _drop_nobody(c)
+        self._delete_video_thumbs(vids)
 
     def folders(self):
         return [r['path'] for r in self.q('SELECT path FROM folders')]
@@ -702,14 +725,19 @@ class Catalog:
         known = {os.path.normcase(r['path']): (r['id'], r['size'], r['mtime'], r['thumb'])
                  for r in self.q('SELECT id, path, size, mtime, thumb FROM photos WHERE ' + w, p)}
         lib = os.path.normcase(self.dir)
-        dirs, todo, seen, n = [], [], set(), 0
+        dirs, todo, seen, n, videos = [], [], set(), 0, []
         for dirpath, dirnames, filenames in os.walk(root):
             job.check()
             dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS and not d.startswith('.')
                                  and os.path.normcase(os.path.join(dirpath, d)) != lib)
             dirs.append(dirpath)
             for fn in filenames:
-                if not fn.lower().endswith(SUPPORTED_EXTS) or fn.startswith('._'): continue
+                if fn.startswith('._'): continue
+                if fn.lower().endswith(VIDEO_EXTS):
+                    try: videos.append((os.path.join(dirpath, fn), os.stat(os.path.join(dirpath, fn))))
+                    except OSError: pass
+                    continue
+                if not fn.lower().endswith(SUPPORTED_EXTS): continue
                 fp = os.path.join(dirpath, fn)
                 try:
                     st = os.stat(fp)
@@ -747,8 +775,111 @@ class Catalog:
         n = self.inherit_from_originals(root)
         if n: job.log('info', f'{n} developed or exported file{"s take" if n != 1 else " takes"} the date and camera details of the original')
         self._read_focus(root, job, threads)
+        self._scan_videos(root, videos, job)
         need = [r['id'] for r in self.q('SELECT id FROM photos WHERE thumb = 0 AND missing = 0 AND ' + w, p)]
         return need
+
+    def _scan_videos(self, root, found, job, threads=4):
+        """Catalogue the videos found beside the photos: add new ones (details and a thumbnail from one frame), re-read
+        changed ones, flag vanished ones as missing."""
+        w, p = _under('path', root)
+        known = {os.path.normcase(r['path']): (r['id'], r['size'], r['mtime'], r['thumb'])
+                 for r in self.q('SELECT id, path, size, mtime, thumb FROM videos WHERE ' + w, p)}
+        seen = {os.path.normcase(fp) for fp, _ in found}
+        todo = []
+        for fp, st in found:
+            o = known.get(os.path.normcase(fp))
+            if o is None or o[1] != st.st_size or abs((o[2] or 0) - st.st_mtime) > 1 or o[3] == 0: todo.append((fp, st))
+        gone = [v[0] for k, v in known.items() if k not in seen]
+        with self.tx() as c:
+            c.execute('UPDATE videos SET missing = 0 WHERE missing = 1 AND ' + w, p)
+            c.executemany('UPDATE videos SET missing = 1 WHERE id = ?', [(i,) for i in gone])
+        if gone: job.log('warn', f'{len(gone)} catalogued video{"s are" if len(gone) != 1 else " is"} no longer on disk (marked missing)')
+        if found: job.log('info', f'{root}: {len(found)} videos, {len(todo)} new or changed')
+        if not todo: return 0
+        now = datetime.now().isoformat(' ', 'seconds')
+        done = 0
+        with ThreadPoolExecutor(threads) as ex:   # FFmpeg decodes without the GIL
+            for i in range(0, len(todo), 16):
+                job.check()
+                chunk = todo[i:i + 16]
+                for (fp, st), (m, im) in zip(chunk, ex.map(lambda a: _safe_video(*a), chunk)):
+                    with self.tx() as c:
+                        c.execute(VIDEO_UPSERT, dict(m, path=fp, folder=os.path.dirname(fp), name=os.path.basename(fp),
+                                                     ext=os.path.splitext(fp)[1].lower(), size=st.st_size, mtime=st.st_mtime, added=now))
+                        vid = c.execute('SELECT id FROM videos WHERE path = ?', (fp,)).fetchone()[0]
+                    ok = -1
+                    if im is not None:
+                        try: self._write_video_thumbs(vid, im); ok = 1
+                        except Exception as e:
+                            if _disk_full(e): raise
+                    with self.tx() as c:
+                        c.execute('UPDATE videos SET thumb = ? WHERE id = ?', (ok, vid))
+                done += len(chunk)
+                job.progress(done / len(todo), f'Reading videos {done}/{len(todo)}')
+        return done
+
+    def video_thumb_path(self, vid, size):
+        return os.path.join(self.thumb_dir, 'videos', f'{vid // 1000:04d}', f'{vid}_{size}.jpg')
+
+    def best_video_thumb(self, vid, px):
+        for s in [s for s in VIDEO_THUMB_SIZES if s >= px] + list(reversed(VIDEO_THUMB_SIZES)):
+            p = self.video_thumb_path(vid, s)
+            if os.path.exists(p): return p
+        return None
+
+    def _write_video_thumbs(self, vid, im):
+        os.makedirs(os.path.dirname(self.video_thumb_path(vid, 512)), exist_ok=True)
+        for s in VIDEO_THUMB_SIZES:
+            t = im.copy(); t.thumbnail((s, s), Image.LANCZOS)
+            p = self.video_thumb_path(vid, s)
+            t.save(p + '.part', 'JPEG', quality=85, optimize=True)
+            os.replace(p + '.part', p)
+
+    def _delete_video_thumbs(self, ids):
+        for vid in ids:
+            for s in VIDEO_THUMB_SIZES:
+                try: os.remove(self.video_thumb_path(vid, s))
+                except OSError: pass
+
+    def video_ids(self, folder=None, recursive=True, text='', rating=None, sort='Date taken', desc=False):
+        """The videos in a folder (and its subfolders), whose name holds text, rated at least rating ('unrated': 0 only)."""
+        where, params = ['1'], []
+        if folder:
+            if recursive:
+                w, p = _under('path', folder); where.append(w); params += p
+            else:
+                where.append('folder = ?'); params.append(folder)
+        if text: where.append('name LIKE ?'); params.append(f'%{text}%')
+        if rating == 'unrated': where.append('rating = 0')
+        elif rating: where.append('rating >= ?'); params.append(int(rating))
+        order = VIDEO_SORTS.get(sort, VIDEO_SORTS['Date taken']).format(d='DESC' if desc else 'ASC')
+        return [r[0] for r in self.q(f'SELECT id FROM videos WHERE {" AND ".join(where)} ORDER BY {order}', params)]
+
+    def video_rows(self, ids, cols='*'):
+        out = {}
+        for i in range(0, len(ids), 900):
+            part = ids[i:i + 900]
+            for r in self.q(f'SELECT {cols} FROM videos WHERE id IN ({",".join("?" * len(part))})', part):
+                out[r['id']] = r
+        return out
+
+    def video_folder_counts(self):
+        return {r[0]: r[1] for r in self.q('SELECT folder, COUNT(*) FROM videos GROUP BY folder')}
+
+    def set_video_rating(self, ids, rating):
+        with self.tx() as c:
+            c.executemany('UPDATE videos SET rating = ? WHERE id = ?', [(int(rating), i) for i in ids])
+
+    def forget_videos(self, ids):
+        """Forget videos (their ratings and thumbnails). The files are not touched."""
+        ids = list(ids)
+        with self.tx() as c:
+            for i in range(0, len(ids), 900):
+                part = ids[i:i + 900]
+                c.execute(f'DELETE FROM videos WHERE id IN ({",".join("?" * len(part))})', part)
+        self._delete_video_thumbs(ids)
+        return len(ids)
 
     def _recheck_dates(self, root, job):
         """Once per folder: catalogues made before 'datetime' existed counted the TIFF DateTime tag (when an editor
@@ -1080,12 +1211,16 @@ class Catalog:
         return n
 
     def forget_missing(self):
+        """Forget the photos and videos flagged missing. Returns how many photos."""
         ids = [r['id'] for r in self.q('SELECT id FROM photos WHERE missing = 1')]
+        vids = [r['id'] for r in self.q('SELECT id FROM videos WHERE missing = 1')]
         with self.tx() as c:
             c.execute('DELETE FROM photos WHERE missing = 1')
+            c.execute('DELETE FROM videos WHERE missing = 1')
             c.execute('DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM photo_tags)')
             _drop_nobody(c)
         self._delete_thumbs(ids)
+        self._delete_video_thumbs(vids)
         return len(ids)
 
     def _delete_thumbs(self, ids):
@@ -1443,6 +1578,101 @@ def _safe_meta(fp, st):
         return m
 
 
+VIDEO_UPSERT = '''
+INSERT INTO videos (path, folder, name, ext, size, mtime, taken, taken_src, duration, width, height, fps, added)
+VALUES (:path, :folder, :name, :ext, :size, :mtime, :taken, :taken_src, :duration, :width, :height, :fps, :added)
+ON CONFLICT(path) DO UPDATE SET folder = excluded.folder, name = excluded.name, ext = excluded.ext, size = excluded.size,
+    mtime = excluded.mtime, taken = excluded.taken, taken_src = excluded.taken_src, duration = excluded.duration,
+    width = excluded.width, height = excluded.height, fps = excluded.fps, thumb = 0, missing = 0
+'''
+QT_EPOCH = datetime(1904, 1, 1)
+
+
+def _mp4_header(path):
+    """(creation time in seconds since 1904, duration in s) from an MP4 / MOV file's movie header (mvhd); Nones if none."""
+    with open(path, 'rb') as f:
+        end_all = os.fstat(f.fileno()).st_size
+
+        def boxes(start, end):
+            pos = start
+            while pos + 8 <= end:
+                f.seek(pos)
+                n, t = struct.unpack('>I4s', f.read(8)); hdr = 8
+                if n == 1: n, hdr = struct.unpack('>Q', f.read(8))[0], 16
+                elif n == 0: n = end - pos
+                if n < hdr: return
+                yield t, pos + hdr, pos + n
+                pos += n
+        for t, s, e in list(boxes(0, end_all)):
+            if t != b'moov': continue
+            for t2, s2, e2 in list(boxes(s, e)):
+                if t2 != b'mvhd': continue
+                f.seek(s2); d = f.read(32)
+                if d[0] == 1: ct, _, ts, du = struct.unpack('>QQIQ', d[4:32])
+                else: ct, _, ts, du = struct.unpack('>IIII', d[4:20])
+                return ct or None, (du / ts if ts and du else None)
+    return None, None
+
+
+def _video_taken(ct, mtime):
+    """When a video was taken: the header's time, which phones write in UTC and many cameras in local time (the file's
+    modification time, when it is close, says which), else the modification time."""
+    m = datetime.fromtimestamp(mtime)
+    if ct:
+        try:
+            raw = QT_EPOCH + timedelta(seconds=ct)
+            if 1995 <= raw.year <= datetime.now().year + 1:
+                as_utc = raw.replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+                best = min((as_utc, raw), key=lambda d: abs((d - m).total_seconds()))
+                return (best if abs((best - m).total_seconds()) < 30 * 3600 else as_utc), 'video'
+        except (OverflowError, ValueError):
+            pass
+    return m, 'file'
+
+
+def read_video(path, st):
+    """(details, a frame as a PIL image or None): duration, size, frame rate and date, and a frame a tenth of the way in
+    (at most 2 s: past a fade from black, still the start of the shot)."""
+    import cv2
+    try: ct, dur = _mp4_header(path)
+    except Exception: ct, dur = None, None
+    m = dict(duration=dur, width=None, height=None, fps=None)
+    im = None
+    cap = cv2.VideoCapture(path)
+    try:
+        if cap.isOpened():
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            m['fps'] = round(fps, 3) if fps and 0 < fps < 1000 else None
+            n = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+            if not m['duration'] and m['fps'] and n > 0: m['duration'] = n / m['fps']
+            if m['duration']: cap.set(cv2.CAP_PROP_POS_MSEC, min(2.0, m['duration'] / 10) * 1000)
+            ok, frame = cap.read()
+            if not ok:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0); ok, frame = cap.read()
+            if ok and frame is not None:
+                m['height'], m['width'] = frame.shape[:2]      # as shown: OpenCV applies the rotation in the file
+                im = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    finally:
+        cap.release()
+    taken, src = _video_taken(ct, st.st_mtime)
+    m['taken'], m['taken_src'] = taken.strftime('%Y-%m-%d %H:%M:%S'), src
+    return m, im
+
+
+def _safe_video(path, st):
+    try:
+        return read_video(path, st)
+    except Exception:
+        return dict(duration=None, width=None, height=None, fps=None, taken_src='file',
+                    taken=datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M:%S')), None
+
+
+def fmt_duration(s):
+    if not s: return ''
+    s = int(round(s))
+    return f'{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}' if s >= 3600 else f'{s // 60}:{s % 60:02d}'
+
+
 def fmt_bytes(n):
     return f'{n / 2 ** 30:.2f} GB' if n >= 2 ** 30 else f'{n / 2 ** 20:.1f} MB' if n >= 2 ** 20 else f'{n / 1024:.0f} KB'
 
@@ -1613,6 +1843,7 @@ def restore_backup(bdir, library_to, photos_to, job):
                 n = len(norm(old).rstrip(os.sep)) + 1
                 w, p = _under('path', old)
                 c.execute(f'UPDATE photos SET path = ? || substr(path, ?), folder = ? || substr(folder, ?) WHERE {w}', (new, n, new, n, *p))
+                c.execute(f'UPDATE videos SET path = ? || substr(path, ?), folder = ? || substr(folder, ?) WHERE {w}', (new, n, new, n, *p))
                 c.execute(f'UPDATE folders SET path = ? || substr(path, ?) WHERE {w}', (new, n, *p))
                 c.execute('UPDATE roots SET path = ? WHERE path = ? COLLATE NOCASE', (new, norm(old)))
             c.commit()
